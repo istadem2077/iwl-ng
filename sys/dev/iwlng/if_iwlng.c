@@ -1,0 +1,2753 @@
+/*-
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Copyright (c) 2026, Ismayil Taghi-Zada
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. Neither the name of the copyright holder nor the names of its
+ *    contributors may be used to endorse or promote products derived from
+ *    this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * Portions of this file are adapted from OpenBSD's iwm(4) driver
+ * (sys/dev/pci/if_iwm.c) and carry the following notices:
+ *
+ * Copyright (c) 2014, 2016 genua gmbh <info@genua.de>
+ *   Author: Stefan Sperling <stsp@openbsd.org>
+ * Copyright (c) 2014 Fixup Software Ltd.
+ * Copyright (c) 2017 Stefan Sperling <stsp@openbsd.org>
+ * Copyright (c) 2007-2010 Damien Bergamini <damien.bergamini@free.fr>
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ *
+ * which in turn is based on BSD-licensed source modules of the Linux
+ * iwlwifi driver:
+ *
+ * Copyright(c) 2005 - 2013 Intel Corporation. All rights reserved.
+ * Copyright(c) 2013 - 2015 Intel Mobile Communications GmbH
+ * Copyright(c) 2016 Intel Deutschland GmbH
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ *  * Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *  * Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *  * Neither the name Intel Corporation nor the names of its
+ *    contributors may be used to endorse or promote products derived
+ *    from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * iwlng(4) - a native net80211 driver for the Intel Wireless-AC 9560
+ * (integrated "CNVi" 9000-series MAC with the Jefferson Peak RF module).
+ *
+ * The driver talks to Intel's "MVM" firmware (iwlwifi-9000-pu-b0-jf-b0-46)
+ * directly; it does not use the LinuxKPI compatibility layer.  The
+ * firmware interface follows the publicly documented iwlwifi API as also
+ * implemented by OpenBSD's iwm(4).
+ *
+ * Supported: station mode, 802.11a/b/g/n (HT20/HT40, up to 2 spatial
+ * streams), A-MPDU reception, firmware scan offload, software crypto via
+ * net80211 (WEP/TKIP/CCMP).
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/bus.h>
+#include <sys/endian.h>
+#include <sys/firmware.h>
+#include <sys/kernel.h>
+#include <sys/linker.h>
+#include <sys/lock.h>
+#include <sys/malloc.h>
+#include <sys/mbuf.h>
+#include <sys/module.h>
+#include <sys/mutex.h>
+#include <sys/proc.h>
+#include <sys/rman.h>
+#include <sys/socket.h>
+#include <sys/sockio.h>
+#include <sys/sysctl.h>
+#include <sys/taskqueue.h>
+
+#include <machine/bus.h>
+#include <machine/resource.h>
+
+#include <dev/pci/pcireg.h>
+#include <dev/pci/pcivar.h>
+
+#include <net/bpf.h>
+#include <net/if.h>
+#include <net/if_var.h>
+#include <net/if_arp.h>
+#include <net/if_dl.h>
+#include <net/if_media.h>
+#include <net/if_types.h>
+#include <net/ethernet.h>
+
+#include <netinet/in.h>
+#include <netinet/if_ether.h>
+
+#include <net80211/ieee80211_var.h>
+#include <net80211/ieee80211_ht.h>
+#include <net80211/ieee80211_input.h>
+#include <net80211/ieee80211_regdomain.h>
+#include <net80211/ieee80211_ratectl.h>
+#include <net80211/ieee80211_radiotap.h>
+
+#include <dev/iwlng/if_iwlngreg.h>
+#include <dev/iwlng/if_iwlngvar.h>
+
+/* RX reorder notifications (multi-queue RX); reordering is done by net80211. */
+#define	IWL_BAR_FRAME_RELEASE		0xc2
+#define	IWL_FRAME_RELEASE		0xc3
+
+/* Single- and dual-LMAC layouts of the ALIVE notification. */
+struct iwl_lmac_alive {
+	uint32_t ucode_major;
+	uint32_t ucode_minor;
+	uint8_t ver_subtype;
+	uint8_t ver_type;
+	uint8_t mac;
+	uint8_t opt;
+	uint32_t timestamp;
+	uint32_t error_event_table_ptr;
+	uint32_t log_event_table_ptr;
+	uint32_t cpu_register_ptr;
+	uint32_t dbgm_config_ptr;
+	uint32_t alive_counter_ptr;
+	uint32_t scd_base_ptr;
+	uint32_t st_fwrd_addr;
+	uint32_t st_fwrd_size;
+} __packed;
+
+struct iwl_umac_alive {
+	uint32_t umac_major;
+	uint32_t umac_minor;
+	uint32_t error_info_addr;
+	uint32_t dbg_print_buff_addr;
+} __packed;
+
+struct iwl_alive_ntf_v3 {
+	uint16_t status;
+	uint16_t flags;
+	struct iwl_lmac_alive lmac_data;
+	struct iwl_umac_alive umac_data;
+} __packed;
+
+struct iwl_alive_ntf_v4 {
+	uint16_t status;
+	uint16_t flags;
+	struct iwl_lmac_alive lmac_data[2];
+	struct iwl_umac_alive umac_data;
+} __packed;
+
+/* Firmware ABI sanity checks (sizes from the iwlwifi firmware API). */
+CTASSERT(sizeof(struct iwl_tfd) == 128);
+CTASSERT(sizeof(struct iwl_tx_cmd) == 56);
+CTASSERT(sizeof(struct iwl_rx_mpdu_desc) == 48);
+CTASSERT(sizeof(struct iwl_add_sta_cmd) == 48);
+CTASSERT(sizeof(struct iwl_alive_ntf_v3) == 68);
+CTASSERT(sizeof(struct iwl_alive_ntf_v4) == 116);
+CTASSERT(IWL_SCAN_REQ_UMAC_SIZE_V8 == 52);
+
+static const struct iwl_dev {
+	uint16_t	device;
+	uint32_t	xtal_latency;
+	uint32_t	extra_phy_config;
+	const char	*name;
+} iwl_devices[] = {
+	{ 0x9df0, 650, 0, "Intel(R) Wireless-AC 9560 160MHz" },
+	{ 0xa370, 650, 0, "Intel(R) Wireless-AC 9560 160MHz" },
+	{ 0x31dc, 670, IWL_FW_PHY_CFG_SHARED_CLK,
+	    "Intel(R) Wireless-AC 9560 160MHz" },
+	{ 0x30dc, 650, 0, "Intel(R) Wireless-AC 9560 160MHz" },
+	{ 0x271c, 650, 0, "Intel(R) Wireless-AC 9560 160MHz" },
+};
+
+static SYSCTL_NODE(_hw, OID_AUTO, iwlng, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "Intel Wireless-AC 9560 driver parameters");
+static int iwl_disable_11n = 0;
+SYSCTL_INT(_hw_iwlng, OID_AUTO, disable_11n, CTLFLAG_RDTUN,
+    &iwl_disable_11n, 0, "disable 802.11n support");
+
+static int	iwl_probe(device_t);
+static int	iwl_attach(device_t);
+static int	iwl_detach(device_t);
+static int	iwl_suspend(device_t);
+static int	iwl_resume(device_t);
+static void	iwl_preinit(void *);
+static int	iwl_detach_local(struct iwl_softc *, int);
+
+static struct ieee80211vap *iwl_vap_create(struct ieee80211com *,
+		    const char [IFNAMSIZ], int, enum ieee80211_opmode, int,
+		    const uint8_t [IEEE80211_ADDR_LEN],
+		    const uint8_t [IEEE80211_ADDR_LEN]);
+static void	iwl_vap_delete(struct ieee80211vap *);
+static struct ieee80211_node *iwl_node_alloc(struct ieee80211vap *,
+		    const uint8_t [IEEE80211_ADDR_LEN]);
+static int	iwl_newstate(struct ieee80211vap *, enum ieee80211_state,
+		    int);
+static void	iwl_parent(struct ieee80211com *);
+static int	iwl_transmit(struct ieee80211com *, struct mbuf *);
+static int	iwl_raw_xmit(struct ieee80211_node *, struct mbuf *,
+		    const struct ieee80211_bpf_params *);
+static void	iwl_scan_start(struct ieee80211com *);
+static void	iwl_scan_end(struct ieee80211com *);
+static void	iwl_set_channel(struct ieee80211com *);
+static void	iwl_scan_curchan(struct ieee80211_scan_state *, unsigned long);
+static void	iwl_scan_mindwell(struct ieee80211_scan_state *);
+static void	iwl_update_mcast(struct ieee80211com *);
+static int	iwl_ampdu_rx_start(struct ieee80211_node *,
+		    struct ieee80211_rx_ampdu *, int, int, int);
+static void	iwl_ampdu_rx_stop(struct ieee80211_node *,
+		    struct ieee80211_rx_ampdu *);
+
+static void	iwl_init(struct iwl_softc *);
+static void	iwl_stop(struct iwl_softc *);
+static void	iwl_start(struct iwl_softc *);
+static void	iwl_watchdog(void *);
+static void	iwl_endscan_task(void *, int);
+static void	iwl_rftoggle_task(void *, int);
+static void	iwl_restart_task(void *, int);
+static void	iwl_bmiss_task(void *, int);
+static void	iwl_ba_task(void *, int);
+static void	iwl_mac_ctxt_task(void *, int);
+
+/*
+ * PCI glue.
+ */
+
+static const struct iwl_dev *
+iwl_lookup(device_t dev)
+{
+	int i;
+
+	if (pci_get_vendor(dev) != 0x8086)
+		return (NULL);
+	for (i = 0; i < nitems(iwl_devices); i++)
+		if (pci_get_device(dev) == iwl_devices[i].device)
+			return (&iwl_devices[i]);
+	return (NULL);
+}
+
+static int
+iwl_probe(device_t dev)
+{
+	const struct iwl_dev *d;
+
+	if ((d = iwl_lookup(dev)) == NULL)
+		return (ENXIO);
+	device_set_desc(dev, d->name);
+	/*
+	 * Prefer this driver over iwm(4)/iwlwifi(4) when both are loaded,
+	 * but leave room for a vendor driver.
+	 */
+	return (BUS_PROBE_DEFAULT + 1);
+}
+
+#define	PCI_CFG_RETRY_TIMEOUT	0x041
+
+static int
+iwl_pci_attach(device_t dev)
+{
+	struct iwl_softc *sc = device_get_softc(dev);
+	int count, error, rid;
+	uint16_t reg;
+
+	/*
+	 * We disable the RETRY_TIMEOUT register (0x41) to keep
+	 * PCI Tx retries from interfering with C3 CPU state.
+	 */
+	pci_write_config(dev, PCI_CFG_RETRY_TIMEOUT, 0x00, 1);
+
+	/* Enable bus-mastering and hardware bug workaround. */
+	pci_enable_busmaster(dev);
+	reg = pci_read_config(dev, PCIR_STATUS, sizeof(reg));
+	/* if !MSI */
+	if (reg & PCIM_STATUS_INTxSTATE)
+		reg &= ~PCIM_STATUS_INTxSTATE;
+	pci_write_config(dev, PCIR_STATUS, reg, sizeof(reg));
+
+	rid = PCIR_BAR(0);
+	sc->sc_mem = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid,
+	    RF_ACTIVE);
+	if (sc->sc_mem == NULL) {
+		device_printf(sc->sc_dev, "can't map mem space\n");
+		return (ENXIO);
+	}
+	sc->sc_st = rman_get_bustag(sc->sc_mem);
+	sc->sc_sh = rman_get_bushandle(sc->sc_mem);
+
+	/* MSI is used; the RX multi-queue hardware is told so later. */
+	count = 1;
+	rid = 0;
+	if (pci_alloc_msi(dev, &count) == 0)
+		rid = 1;
+	sc->sc_irq = bus_alloc_resource_any(dev, SYS_RES_IRQ, &rid,
+	    RF_ACTIVE | (rid != 0 ? 0 : RF_SHAREABLE));
+	if (sc->sc_irq == NULL) {
+		device_printf(dev, "can't map interrupt\n");
+		return (ENXIO);
+	}
+	error = bus_setup_intr(dev, sc->sc_irq, INTR_TYPE_NET | INTR_MPSAFE,
+	    NULL, iwl_intr, sc, &sc->sc_ih);
+	if (error != 0) {
+		device_printf(dev, "can't establish interrupt\n");
+		return (error);
+	}
+
+	sc->sc_dmat = bus_get_dma_tag(sc->sc_dev);
+	return (0);
+}
+
+static void
+iwl_pci_detach(device_t dev)
+{
+	struct iwl_softc *sc = device_get_softc(dev);
+
+	if (sc->sc_irq != NULL) {
+		if (sc->sc_ih != NULL)
+			bus_teardown_intr(dev, sc->sc_irq, sc->sc_ih);
+		sc->sc_ih = NULL;
+		bus_release_resource(dev, SYS_RES_IRQ,
+		    rman_get_rid(sc->sc_irq), sc->sc_irq);
+		pci_release_msi(dev);
+		sc->sc_irq = NULL;
+	}
+	if (sc->sc_mem != NULL) {
+		bus_release_resource(dev, SYS_RES_MEMORY,
+		    rman_get_rid(sc->sc_mem), sc->sc_mem);
+		sc->sc_mem = NULL;
+	}
+}
+
+static int
+iwl_attach(device_t dev)
+{
+	struct iwl_softc *sc = device_get_softc(dev);
+	const struct iwl_dev *d = iwl_lookup(dev);
+	int error, txq_i;
+	uint32_t hw_step;
+
+	sc->sc_dev = dev;
+	sc->sc_devid = pci_get_device(dev);
+	sc->sc_name = d->name;
+	sc->sc_integrated = 1;
+	sc->sc_xtal_latency = d->xtal_latency;
+	sc->sc_extra_phy_config = d->extra_phy_config;
+	sc->sc_attached = 1;
+	sc->sc_sf_state = IWL_SF_UNINIT;
+	IWL_LOCK_INIT(sc);
+	mbufq_init(&sc->sc_snd, ifqmaxlen);
+	callout_init_mtx(&sc->sc_watchdog_to, &sc->sc_mtx, 0);
+	TASK_INIT(&sc->sc_es_task, 0, iwl_endscan_task, sc);
+	TASK_INIT(&sc->sc_rftoggle_task, 0, iwl_rftoggle_task, sc);
+	TASK_INIT(&sc->sc_restart_task, 0, iwl_restart_task, sc);
+	TASK_INIT(&sc->sc_bmiss_task, 0, iwl_bmiss_task, sc);
+	TASK_INIT(&sc->sc_ba_task, 0, iwl_ba_task, sc);
+	TASK_INIT(&sc->sc_mac_ctxt_task, 0, iwl_mac_ctxt_task, sc);
+
+	sc->sc_tq = taskqueue_create("iwlng_taskq", M_WAITOK,
+	    taskqueue_thread_enqueue, &sc->sc_tq);
+	error = taskqueue_start_threads(&sc->sc_tq, 1, PI_NET, "%s taskq",
+	    device_get_nameunit(dev));
+	if (error != 0) {
+		device_printf(dev, "can't start taskq thread, error %d\n",
+		    error);
+		goto fail;
+	}
+
+	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "debug",
+	    CTLFLAG_RW, &sc->sc_debug, 0, "debug message mask");
+
+	error = iwl_pci_attach(dev);
+	if (error != 0)
+		goto fail;
+
+	sc->sc_hw_rev = IWL_READ(sc, IWL_CSR_HW_REV);
+	sc->sc_hw_id = (sc->sc_devid << 16) + pci_get_subdevice(dev);
+
+	/*
+	 * In the 8000 HW family the format of the 4 bytes of CSR_HW_REV have
+	 * changed, and now the revision step also includes bit 0-1 (no more
+	 * "dash" value). To keep hw_rev backwards compatible - we'll store it
+	 * in the old format.
+	 */
+	sc->sc_hw_rev = (sc->sc_hw_rev & 0xfff0) |
+	    (IWL_CSR_HW_REV_STEP(sc->sc_hw_rev << 2) << 2);
+
+	if (iwl_prepare_card_hw(sc) != 0) {
+		device_printf(dev, "could not initialize hardware\n");
+		goto fail;
+	}
+
+	/*
+	 * In order to recognize C step the driver should read the
+	 * chip version id located at the AUX bus MISC address.
+	 */
+	IWL_SETBITS(sc, IWL_CSR_GP_CNTRL, IWL_CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+	DELAY(2);
+	if (!iwl_poll_bit(sc, IWL_CSR_GP_CNTRL,
+	    IWL_CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY,
+	    IWL_CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000)) {
+		device_printf(dev, "failed to wake up the nic\n");
+		goto fail;
+	}
+	if (iwl_nic_lock(sc)) {
+		hw_step = iwl_read_prph(sc, IWL_WFPM_CTRL_REG);
+		hw_step |= IWL_ENABLE_WFPM;
+		iwl_write_prph(sc, IWL_WFPM_CTRL_REG, hw_step);
+		hw_step = iwl_read_prph(sc, IWL_AUX_MISC_REG);
+		hw_step = (hw_step >> IWL_HW_STEP_LOCATION_BITS) & 0xF;
+		if (hw_step == 0x3)
+			sc->sc_hw_rev = (sc->sc_hw_rev & 0xFFFFFFF3) |
+			    (IWL_SILICON_C_STEP << 2);
+		iwl_nic_unlock(sc);
+	} else {
+		device_printf(dev, "failed to lock the nic\n");
+		goto fail;
+	}
+
+	/* Firmware transfer buffer (16-byte aligned). */
+	error = iwl_dma_contig_alloc(sc->sc_dmat, &sc->fw_dma,
+	    IWL_FWDMASEGSZ, 16);
+	if (error != 0) {
+		device_printf(dev, "could not allocate firmware DMA memory\n");
+		goto fail;
+	}
+
+	/* "Keep warm" page, used internally by the card. */
+	error = iwl_dma_contig_alloc(sc->sc_dmat, &sc->kw_dma, 4096, 4096);
+	if (error != 0) {
+		device_printf(dev, "could not allocate keep warm page\n");
+		goto fail;
+	}
+
+	/* Interrupt cause table. */
+	error = iwl_dma_contig_alloc(sc->sc_dmat, &sc->ict_dma,
+	    IWL_ICT_SIZE, 1 << IWL_ICT_PADDR_SHIFT);
+	if (error != 0) {
+		device_printf(dev, "could not allocate ICT table\n");
+		goto fail;
+	}
+
+	/* TX scheduler byte count tables, 1KB aligned. */
+	error = iwl_dma_contig_alloc(sc->sc_dmat, &sc->sched_dma,
+	    IWL_MAX_QUEUES * sizeof(struct iwl_agn_scd_bc_tbl), 1024);
+	if (error != 0) {
+		device_printf(dev, "could not allocate TX scheduler rings\n");
+		goto fail;
+	}
+
+	for (txq_i = 0; txq_i < nitems(sc->txq); txq_i++) {
+		error = iwl_alloc_tx_ring(sc, &sc->txq[txq_i], txq_i);
+		if (error != 0) {
+			device_printf(dev, "could not allocate TX ring %d\n",
+			    txq_i);
+			goto fail;
+		}
+	}
+
+	error = iwl_alloc_rx_ring(sc, &sc->rxq);
+	if (error != 0) {
+		device_printf(dev, "could not allocate RX ring\n");
+		goto fail;
+	}
+
+	/* Clear pending interrupts. */
+	IWL_WRITE(sc, IWL_CSR_INT, 0xffffffff);
+
+	/*
+	 * The firmware image (and the root file system it may live on)
+	 * is not necessarily available yet; finish attaching once
+	 * interrupts are enabled.
+	 */
+	sc->sc_preinit_hook.ich_func = iwl_preinit;
+	sc->sc_preinit_hook.ich_arg = sc;
+	if (config_intrhook_establish(&sc->sc_preinit_hook) != 0) {
+		device_printf(dev, "config_intrhook_establish failed\n");
+		goto fail;
+	}
+
+	return (0);
+
+fail:
+	iwl_detach_local(sc, 0);
+	return (ENXIO);
+}
+
+/*
+ * Load the INIT firmware and run calibrations (or, with justnvm, only
+ * read the NVM).
+ */
+static int
+iwl_run_init_ucode(struct iwl_softc *sc, int justnvm)
+{
+	const int wait_flags = (IWL_INIT_COMPLETE | IWL_CALIB_COMPLETE);
+	int error;
+
+	IWL_LOCK_ASSERT(sc);
+
+	if ((sc->sc_flags & IWL_FLAG_RFKILL) && !justnvm) {
+		device_printf(sc->sc_dev,
+		    "radio is disabled by hardware switch\n");
+		return (EPERM);
+	}
+
+	sc->sc_init_complete = 0;
+	error = iwl_load_ucode_wait_alive(sc, IWL_UCODE_TYPE_INIT);
+	if (error != 0) {
+		device_printf(sc->sc_dev, "failed to load init firmware\n");
+		return (error);
+	}
+
+	if (justnvm) {
+		error = iwl_nvm_init(sc);
+		if (error != 0) {
+			device_printf(sc->sc_dev, "failed to read nvm\n");
+			return (error);
+		}
+		return (0);
+	}
+
+	error = iwl_sf_config(sc, IWL_SF_INIT_OFF);
+	if (error != 0)
+		return (error);
+
+	/* Send TX valid antennas before triggering calibrations */
+	error = iwl_send_tx_ant_cfg(sc, iwl_fw_valid_tx_ant(sc));
+	if (error != 0)
+		return (error);
+
+	/*
+	 * Send phy configurations command to init uCode
+	 * to start the 16.0 uCode init image internal calibrations.
+	 */
+	error = iwl_send_phy_cfg_cmd(sc);
+	if (error != 0)
+		return (error);
+
+	/*
+	 * Nothing to do but wait for the init complete and phy DB
+	 * notifications from the firmware.
+	 */
+	while ((sc->sc_init_complete & wait_flags) != wait_flags) {
+		error = msleep(&sc->sc_init_complete, &sc->sc_mtx, 0,
+		    "iwlinit", 2 * hz);
+		if (error != 0) {
+			device_printf(sc->sc_dev,
+			    "timeout waiting for calibration results "
+			    "(0x%x)\n", sc->sc_init_complete);
+			break;
+		}
+		if (sc->sc_flags & IWL_FLAG_HW_ERR) {
+			error = EIO;
+			break;
+		}
+	}
+
+	return (error);
+}
+
+static void
+iwl_setup_ht(struct iwl_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	uint8_t rx_ant;
+
+	if (!sc->sc_nvm.sku_cap_11n_enable || iwl_disable_11n)
+		return;
+
+	ic->ic_htcaps = IEEE80211_HTC_HT |	/* HT operation */
+	    IEEE80211_HTCAP_SMPS_OFF |		/* SM PS mode disabled */
+	    IEEE80211_HTCAP_CHWIDTH40 |		/* 40 MHz channel width */
+	    IEEE80211_HTCAP_SHORTGI20 |		/* short GI in 20 MHz */
+	    IEEE80211_HTCAP_SHORTGI40 |		/* short GI in 40 MHz */
+	    IEEE80211_HTCAP_DSSSCCK40 |		/* DSSS/CCK in 40 MHz */
+	    IEEE80211_HTCAP_MAXAMSDU_3839 |	/* max A-MSDU length */
+	    IEEE80211_HTC_RXUNEQUAL;
+	/*
+	 * Note: TX aggregation (IEEE80211_HTC_AMPDU) is not offered yet;
+	 * A-MPDU reception is.
+	 */
+
+	rx_ant = iwl_fw_valid_rx_ant(sc);
+	ic->ic_txstream = iwl_mimo_enabled(sc) ? 2 : 1;
+	ic->ic_rxstream = ((rx_ant & IWL_ANT_AB) == IWL_ANT_AB &&
+	    !sc->sc_nvm.sku_cap_mimo_disable) ? 2 : 1;
+}
+
+static void
+iwl_radiotap_attach(struct iwl_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	ieee80211_radiotap_attach(ic,
+	    &sc->sc_txtap.wt_ihdr, sizeof(sc->sc_txtap),
+	    IWL_TX_RADIOTAP_PRESENT,
+	    &sc->sc_rxtap.wr_ihdr, sizeof(sc->sc_rxtap),
+	    IWL_RX_RADIOTAP_PRESENT);
+}
+
+static void
+iwl_preinit(void *arg)
+{
+	struct iwl_softc *sc = arg;
+	device_t dev = sc->sc_dev;
+	struct ieee80211com *ic = &sc->sc_ic;
+	int error, i;
+
+	/* firmware_get() may sleep; do not hold the driver lock. */
+	error = iwl_read_firmware(sc);
+	if (error != 0)
+		goto fail;
+
+	IWL_LOCK(sc);
+	if ((error = iwl_start_hw(sc)) != 0) {
+		device_printf(dev, "could not initialize hardware\n");
+		IWL_UNLOCK(sc);
+		goto fail;
+	}
+
+	error = iwl_run_init_ucode(sc, 1);
+	iwl_stop_device(sc);
+	if (error != 0) {
+		IWL_UNLOCK(sc);
+		goto fail;
+	}
+	sc->sc_flags |= IWL_FLAG_STOPPED;
+	IWL_UNLOCK(sc);
+
+	device_printf(dev, "hw rev 0x%x, fw %s (%s), address %6D\n",
+	    sc->sc_hw_rev & IWL_CSR_HW_REV_TYPE_MSK, sc->sc_fwver,
+	    sc->sc_fw.fw_name, sc->sc_nvm.hw_addr, ":");
+
+	ic->ic_softc = sc;
+	ic->ic_name = device_get_nameunit(dev);
+	ic->ic_phytype = IEEE80211_T_OFDM;	/* not only, but not used */
+	ic->ic_opmode = IEEE80211_M_STA;	/* default to BSS mode */
+	IEEE80211_ADDR_COPY(ic->ic_macaddr, sc->sc_nvm.hw_addr);
+
+	/* Set device capabilities. */
+	ic->ic_caps =
+	    IEEE80211_C_STA |
+	    IEEE80211_C_WPA |		/* WPA/RSN */
+	    IEEE80211_C_WME |
+	    IEEE80211_C_PMGT |
+	    IEEE80211_C_SHSLOT |	/* short slot time supported */
+	    IEEE80211_C_SHPREAMBLE;	/* short preamble supported */
+	ic->ic_flags_ext |= IEEE80211_FEXT_SCAN_OFFLOAD;
+	ic->ic_flags_ext |= IEEE80211_FEXT_SEQNO_OFFLOAD;
+
+	iwl_setup_ht(sc);
+
+	for (i = 0; i < nitems(sc->sc_phyctxt); i++) {
+		sc->sc_phyctxt[i].id = i;
+		sc->sc_phyctxt[i].color = 0;
+		sc->sc_phyctxt[i].ref = 0;
+		sc->sc_phyctxt[i].channel = NULL;
+		sc->sc_phyctxt[i].sco = IEEE80211_HTINFO_2NDCHAN_NONE;
+	}
+	sc->sc_noise = -96;
+
+	iwl_getradiocaps(ic, IEEE80211_CHAN_MAX, &ic->ic_nchans,
+	    ic->ic_channels);
+	if (ic->ic_nchans == 0) {
+		device_printf(dev, "no usable channels in NVM\n");
+		goto fail;
+	}
+
+	ieee80211_ifattach(ic);
+	ic->ic_vap_create = iwl_vap_create;
+	ic->ic_vap_delete = iwl_vap_delete;
+	ic->ic_raw_xmit = iwl_raw_xmit;
+	ic->ic_node_alloc = iwl_node_alloc;
+	ic->ic_scan_start = iwl_scan_start;
+	ic->ic_scan_end = iwl_scan_end;
+	ic->ic_update_mcast = iwl_update_mcast;
+	ic->ic_getradiocaps = iwl_getradiocaps;
+	ic->ic_set_channel = iwl_set_channel;
+	ic->ic_scan_curchan = iwl_scan_curchan;
+	ic->ic_scan_mindwell = iwl_scan_mindwell;
+	ic->ic_parent = iwl_parent;
+	ic->ic_transmit = iwl_transmit;
+
+	sc->sc_ampdu_rx_start = ic->ic_ampdu_rx_start;
+	ic->ic_ampdu_rx_start = iwl_ampdu_rx_start;
+	sc->sc_ampdu_rx_stop = ic->ic_ampdu_rx_stop;
+	ic->ic_ampdu_rx_stop = iwl_ampdu_rx_stop;
+
+	iwl_radiotap_attach(sc);
+	if (bootverbose)
+		ieee80211_announce(ic);
+
+	sc->sc_attached = 2;	/* net80211 attached */
+	config_intrhook_disestablish(&sc->sc_preinit_hook);
+	return;
+
+fail:
+	config_intrhook_disestablish(&sc->sc_preinit_hook);
+	iwl_detach_local(sc, 0);
+}
+
+static int
+iwl_detach_local(struct iwl_softc *sc, int do_net80211)
+{
+	device_t dev = sc->sc_dev;
+	int i;
+
+	if (!sc->sc_attached)
+		return (0);
+
+	IWL_LOCK(sc);
+	sc->sc_flags |= IWL_FLAG_DETACHING;
+	IWL_UNLOCK(sc);
+
+	/* Our tasks become no-ops once DETACHING is set. */
+	if (sc->sc_tq != NULL)
+		taskqueue_drain_all(sc->sc_tq);
+
+	if (do_net80211) {
+		ieee80211_draintask(&sc->sc_ic, &sc->sc_es_task);
+		IWL_LOCK(sc);
+		iwl_stop(sc);
+		IWL_UNLOCK(sc);
+		ieee80211_ifdetach(&sc->sc_ic);
+	}
+
+	if (sc->sc_tq != NULL) {
+		taskqueue_drain_all(sc->sc_tq);
+		taskqueue_free(sc->sc_tq);
+		sc->sc_tq = NULL;
+	}
+
+	callout_drain(&sc->sc_watchdog_to);
+
+	if (sc->sc_mem != NULL) {
+		IWL_LOCK(sc);
+		iwl_stop_device(sc);
+		IWL_UNLOCK(sc);
+	}
+
+	/* Free descriptor rings */
+	iwl_free_rx_ring(sc, &sc->rxq);
+	for (i = 0; i < nitems(sc->txq); i++)
+		iwl_free_tx_ring(sc, &sc->txq[i]);
+
+	iwl_free_fw_paging(sc);
+	iwl_fw_info_free(&sc->sc_fw);
+	iwl_phy_db_free(sc);
+
+	iwl_dma_contig_free(&sc->sched_dma);
+	iwl_dma_contig_free(&sc->ict_dma);
+	iwl_dma_contig_free(&sc->kw_dma);
+	iwl_dma_contig_free(&sc->fw_dma);
+
+	for (i = 0; i < IWL_TX_RING_COUNT; i++) {
+		free(sc->sc_cmd_resp_pkt[i], M_DEVBUF);
+		sc->sc_cmd_resp_pkt[i] = NULL;
+	}
+
+	/* Finished with the hardware - detach things */
+	iwl_pci_detach(dev);
+
+	mbufq_drain(&sc->sc_snd);
+	IWL_LOCK_DESTROY(sc);
+	sc->sc_attached = 0;
+
+	return (0);
+}
+
+static int
+iwl_detach(device_t dev)
+{
+	struct iwl_softc *sc = device_get_softc(dev);
+
+	return (iwl_detach_local(sc, sc->sc_attached == 2));
+}
+
+static int
+iwl_suspend(device_t dev)
+{
+	struct iwl_softc *sc = device_get_softc(dev);
+
+	if (sc->sc_attached != 2)
+		return (0);
+	ieee80211_suspend_all(&sc->sc_ic);
+	return (0);
+}
+
+static int
+iwl_resume(device_t dev)
+{
+	struct iwl_softc *sc = device_get_softc(dev);
+
+	/* Clear device-specific "PCI retry timeout" register (41h). */
+	pci_write_config(dev, PCI_CFG_RETRY_TIMEOUT, 0x00, 1);
+
+	if (sc->sc_attached != 2)
+		return (0);
+	ieee80211_resume_all(&sc->sc_ic);
+	return (0);
+}
+
+/*
+ * Device bring-up and shutdown.
+ */
+
+static int
+iwl_init_hw(struct iwl_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	int error, i, ac, qid;
+
+	IWL_LOCK_ASSERT(sc);
+
+	if ((error = iwl_start_hw(sc)) != 0) {
+		device_printf(sc->sc_dev, "could not initialize hardware\n");
+		return (error);
+	}
+
+	error = iwl_run_init_ucode(sc, 0);
+	if (error != 0)
+		return (error);
+
+	/*
+	 * Should stop and start HW since that INIT
+	 * image just loaded
+	 */
+	iwl_stop_device(sc);
+	error = iwl_start_hw(sc);
+	if (error != 0) {
+		device_printf(sc->sc_dev, "could not initialize hardware\n");
+		return (error);
+	}
+
+	/* Restart, this time with the regular firmware */
+	error = iwl_load_ucode_wait_alive(sc, IWL_UCODE_TYPE_REGULAR);
+	if (error != 0) {
+		device_printf(sc->sc_dev, "could not load firmware\n");
+		return (error);
+	}
+
+	/* Keep the device awake while it is being configured. */
+	if (!iwl_nic_lock(sc))
+		return (EBUSY);
+
+	error = iwl_send_tx_ant_cfg(sc, iwl_fw_valid_tx_ant(sc));
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not init tx ant config (error %d)\n", error);
+		goto err;
+	}
+
+	error = iwl_send_phy_db_data(sc);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not init phy db (error %d)\n", error);
+		goto err;
+	}
+
+	error = iwl_send_phy_cfg_cmd(sc);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not send phy config (error %d)\n", error);
+		goto err;
+	}
+
+	error = iwl_send_bt_init_conf(sc);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not init bt coex (error %d)\n", error);
+		goto err;
+	}
+
+	if (iwl_fw_has_capa(sc, IWL_UCODE_TLV_CAPA_SOC_LATENCY_SUPPORT)) {
+		error = iwl_send_soc_conf(sc);
+		if (error != 0)
+			goto err;
+	}
+
+	error = iwl_send_dqa_cmd(sc);
+	if (error != 0)
+		goto err;
+
+	/* Add auxiliary station for scanning */
+	error = iwl_add_aux_sta(sc);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not add aux station (error %d)\n", error);
+		goto err;
+	}
+
+	for (i = 0; i < IWL_NUM_PHY_CTX; i++) {
+		/*
+		 * The channel used here isn't relevant as it's
+		 * going to be overwritten in the other flows.
+		 * For now use the first channel we have.
+		 */
+		sc->sc_phyctxt[i].id = i;
+		sc->sc_phyctxt[i].channel = &ic->ic_channels[0];
+		sc->sc_phyctxt[i].sco = IEEE80211_HTINFO_2NDCHAN_NONE;
+		error = iwl_phy_ctxt_cmd(sc, &sc->sc_phyctxt[i], 1, 1,
+		    IWL_FW_CTXT_ACTION_ADD, 0);
+		if (error != 0) {
+			device_printf(sc->sc_dev,
+			    "could not add phy context %d (error %d)\n",
+			    i, error);
+			goto err;
+		}
+	}
+
+	error = iwl_config_ltr(sc);
+	if (error != 0)
+		device_printf(sc->sc_dev,
+		    "PCIe LTR configuration failed (error %d)\n", error);
+
+	if (iwl_fw_has_capa(sc, IWL_UCODE_TLV_CAPA_CT_KILL_BY_FW)) {
+		error = iwl_send_temp_report_ths_cmd(sc);
+		if (error != 0)
+			goto err;
+	}
+
+	error = iwl_power_update_device(sc);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not send power command (error %d)\n", error);
+		goto err;
+	}
+
+	if (iwl_fw_has_capa(sc, IWL_UCODE_TLV_CAPA_LAR_SUPPORT)) {
+		error = iwl_send_update_mcc_cmd(sc, "ZZ");
+		if (error != 0) {
+			device_printf(sc->sc_dev,
+			    "could not init LAR (error %d)\n", error);
+			goto err;
+		}
+	}
+
+	error = iwl_config_umac_scan(sc);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not configure scan (error %d)\n", error);
+		goto err;
+	}
+
+	for (ac = 0; ac < WME_NUM_AC; ac++) {
+		static const uint8_t ac2fifo[] = {
+			IWL_TX_FIFO_BE, IWL_TX_FIFO_BK,
+			IWL_TX_FIFO_VI, IWL_TX_FIFO_VO,
+		};
+
+		qid = ac + IWL_DQA_MIN_MGMT_QUEUE;
+		error = iwl_enable_txq(sc, IWL_STATION_ID, qid, ac2fifo[ac],
+		    0, IWL_TID_NON_QOS, 0);
+		if (error != 0) {
+			device_printf(sc->sc_dev,
+			    "could not enable Tx queue %d (error %d)\n",
+			    ac, error);
+			goto err;
+		}
+	}
+
+	error = iwl_disable_beacon_filter(sc);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not disable beacon filter (error %d)\n", error);
+		goto err;
+	}
+
+err:
+	iwl_nic_unlock(sc);
+	return (error);
+}
+
+static void
+iwl_init(struct iwl_softc *sc)
+{
+	int error;
+
+	IWL_LOCK_ASSERT(sc);
+
+	if (sc->sc_flags & IWL_FLAG_HW_INITED)
+		return;
+
+	sc->sc_generation++;
+	sc->sc_flags &= ~(IWL_FLAG_STOPPED | IWL_FLAG_HW_ERR);
+
+	error = iwl_init_hw(sc);
+	if (error != 0) {
+		device_printf(sc->sc_dev, "could not start device (error %d)\n",
+		    error);
+		iwl_stop(sc);
+		return;
+	}
+
+	sc->sc_flags |= IWL_FLAG_HW_INITED;
+	callout_reset(&sc->sc_watchdog_to, hz, iwl_watchdog, sc);
+}
+
+static void
+iwl_xmit_queue_drain(struct iwl_softc *sc)
+{
+	struct ieee80211_node *ni;
+	struct mbuf *m;
+
+	while ((m = mbufq_dequeue(&sc->sc_snd)) != NULL) {
+		ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
+		ieee80211_free_node(ni);
+		m_freem(m);
+	}
+}
+
+static void
+iwl_stop(struct iwl_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211vap *vap = TAILQ_FIRST(&ic->ic_vaps);
+
+	IWL_LOCK_ASSERT(sc);
+
+	sc->sc_flags &= ~IWL_FLAG_HW_INITED;
+	sc->sc_flags |= IWL_FLAG_STOPPED;
+	sc->sc_generation++;
+	sc->sc_tx_timer = 0;
+
+	iwl_xmit_queue_drain(sc);
+	iwl_stop_device(sc);
+
+	/* Firmware state is gone; forget about it. */
+	sc->sc_flags &= ~(IWL_FLAG_SCANNING | IWL_FLAG_MAC_ACTIVE |
+	    IWL_FLAG_BINDING_ACTIVE | IWL_FLAG_STA_ACTIVE |
+	    IWL_FLAG_TE_ACTIVE);
+	sc->sc_rx_ba_sessions = 0;
+	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
+	if (vap != NULL && vap->iv_bss != NULL)
+		IWL_NODE(vap->iv_bss)->in_phyctxt = NULL;
+}
+
+static void
+iwl_parent(struct ieee80211com *ic)
+{
+	struct iwl_softc *sc = ic->ic_softc;
+	int startall = 0;
+	int rfkill = 0;
+
+	IWL_LOCK(sc);
+	if (sc->sc_flags & IWL_FLAG_DETACHING) {
+		IWL_UNLOCK(sc);
+		return;
+	}
+	while (sc->sc_flags & IWL_FLAG_BUSY)
+		msleep(&sc->sc_flags, &sc->sc_mtx, 0, "iwlpar", 0);
+	sc->sc_flags |= IWL_FLAG_BUSY;
+	if (ic->ic_nrunning > 0) {
+		if (!(sc->sc_flags & IWL_FLAG_HW_INITED)) {
+			rfkill = iwl_check_rfkill(sc);
+			if (!rfkill) {
+				iwl_init(sc);
+				if (sc->sc_flags & IWL_FLAG_HW_INITED)
+					startall = 1;
+			}
+		}
+	} else if (sc->sc_flags & IWL_FLAG_HW_INITED)
+		iwl_stop(sc);
+	sc->sc_flags &= ~IWL_FLAG_BUSY;
+	wakeup(&sc->sc_flags);
+	IWL_UNLOCK(sc);
+
+	if (startall)
+		ieee80211_start_all(ic);
+	else if (rfkill)
+		device_printf(sc->sc_dev,
+		    "radio is disabled by hardware switch\n");
+}
+
+static void
+iwl_rftoggle_task(void *arg, int npending __unused)
+{
+	struct iwl_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	int rfkill, was_killed;
+
+	if (sc->sc_attached != 2 || (sc->sc_flags & IWL_FLAG_DETACHING))
+		return;
+
+	IWL_LOCK(sc);
+	was_killed = (sc->sc_flags & IWL_FLAG_RFKILL) != 0;
+	rfkill = iwl_check_rfkill(sc);
+	IWL_UNLOCK(sc);
+
+	if (rfkill == was_killed && !rfkill)
+		return;
+	if (rfkill) {
+		device_printf(sc->sc_dev,
+		    "rfkill switch on, disabling radio\n");
+		ieee80211_suspend_all(ic);
+		ieee80211_notify_radio(ic, 0);
+	} else {
+		device_printf(sc->sc_dev,
+		    "rfkill switch off, enabling radio\n");
+		ieee80211_resume_all(ic);
+		ieee80211_notify_radio(ic, 1);
+	}
+}
+
+/* Firmware crashed or hardware error: restart everything. */
+static void
+iwl_restart_task(void *arg, int npending __unused)
+{
+	struct iwl_softc *sc = arg;
+
+	if (sc->sc_attached != 2)
+		return;
+
+	IWL_LOCK(sc);
+	if (sc->sc_flags & IWL_FLAG_DETACHING) {
+		IWL_UNLOCK(sc);
+		return;
+	}
+	if (sc->sc_flags & IWL_FLAG_HW_INITED)
+		iwl_stop(sc);
+	IWL_UNLOCK(sc);
+
+	device_printf(sc->sc_dev, "restarting\n");
+	ieee80211_restart_all(&sc->sc_ic);
+}
+
+static void
+iwl_watchdog(void *arg)
+{
+	struct iwl_softc *sc = arg;
+
+	IWL_LOCK_ASSERT(sc);
+
+	if ((sc->sc_flags & IWL_FLAG_HW_INITED) == 0)
+		return;
+
+	if (sc->sc_tx_timer > 0) {
+		if (--sc->sc_tx_timer == 0) {
+			device_printf(sc->sc_dev, "device timeout\n");
+			iwl_nic_error(sc);
+			counter_u64_add(sc->sc_ic.ic_oerrors, 1);
+			sc->sc_flags |= IWL_FLAG_HW_ERR;
+			taskqueue_enqueue(sc->sc_tq, &sc->sc_restart_task);
+			return;
+		}
+	}
+	callout_reset(&sc->sc_watchdog_to, hz, iwl_watchdog, sc);
+}
+
+/*
+ * net80211 VAP and node management.
+ */
+
+static void
+iwl_vap_update_mac(struct ieee80211vap *vap)
+{
+	struct iwl_softc *sc = vap->iv_ic->ic_softc;
+
+	taskqueue_enqueue(sc->sc_tq, &sc->sc_mac_ctxt_task);
+}
+
+static int
+iwl_vap_update_wme(struct ieee80211vap *vap,
+    const struct wmeParams *wme_params)
+{
+	iwl_vap_update_mac(vap);
+	return (0);
+}
+
+static struct ieee80211vap *
+iwl_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit,
+    enum ieee80211_opmode opmode, int flags,
+    const uint8_t bssid[IEEE80211_ADDR_LEN],
+    const uint8_t mac[IEEE80211_ADDR_LEN])
+{
+	struct iwl_vap *ivp;
+	struct ieee80211vap *vap;
+
+	if (!TAILQ_EMPTY(&ic->ic_vaps))		/* only one at a time */
+		return (NULL);
+	if (opmode != IEEE80211_M_STA)
+		return (NULL);
+
+	ivp = malloc(sizeof(struct iwl_vap), M_80211_VAP, M_WAITOK | M_ZERO);
+	vap = &ivp->iv_vap;
+	ieee80211_vap_setup(ic, vap, name, unit, opmode, flags, bssid);
+	vap->iv_bmissthreshold = 10;		/* override default */
+	/* Override with driver methods. */
+	ivp->iv_newstate = vap->iv_newstate;
+	vap->iv_newstate = iwl_newstate;
+	vap->iv_updateslot = iwl_vap_update_mac;
+	vap->iv_erp_protmode_update = iwl_vap_update_mac;
+	vap->iv_preamble_update = iwl_vap_update_mac;
+	vap->iv_ht_protmode_update = iwl_vap_update_mac;
+	vap->iv_wme_update = iwl_vap_update_wme;
+
+	/* A-MPDU RX parameters. */
+	vap->iv_ampdu_rxmax = IEEE80211_HTCAP_MAXRXAMPDU_64K;
+	vap->iv_ampdu_density = IEEE80211_HTCAP_MPDUDENSITY_NA;
+
+	ieee80211_ratectl_init(vap);
+	/* Complete setup. */
+	ieee80211_vap_attach(vap, ieee80211_media_change,
+	    ieee80211_media_status, mac);
+	ic->ic_opmode = opmode;
+
+	return (vap);
+}
+
+static void
+iwl_vap_delete(struct ieee80211vap *vap)
+{
+	struct iwl_vap *ivp = IWL_VAP(vap);
+
+	ieee80211_ratectl_deinit(vap);
+	ieee80211_vap_detach(vap);
+	free(ivp, M_80211_VAP);
+}
+
+static struct ieee80211_node *
+iwl_node_alloc(struct ieee80211vap *vap, const uint8_t mac[IEEE80211_ADDR_LEN])
+{
+	struct iwl_node *in;
+
+	in = malloc(sizeof(struct iwl_node), M_80211_NODE, M_NOWAIT | M_ZERO);
+	if (in == NULL)
+		return (NULL);
+	in->in_id = IWL_DEFAULT_MACID;
+	in->in_color = IWL_DEFAULT_COLOR;
+	in->tid_disable_ampdu = 0xffff;
+	return (&in->in_ni);
+}
+
+/* Re-send the MAC context after slot time/preamble/protection/WME change. */
+static void
+iwl_mac_ctxt_task(void *arg, int npending __unused)
+{
+	struct iwl_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211vap *vap;
+	struct iwl_node *in;
+	int error;
+
+	IWL_LOCK(sc);
+	vap = TAILQ_FIRST(&ic->ic_vaps);
+	if (vap == NULL || vap->iv_bss == NULL ||
+	    (sc->sc_flags & IWL_FLAG_DETACHING) ||
+	    (sc->sc_flags & IWL_FLAG_MAC_ACTIVE) == 0 ||
+	    (sc->sc_flags & IWL_FLAG_HW_INITED) == 0) {
+		IWL_UNLOCK(sc);
+		return;
+	}
+	in = IWL_NODE(vap->iv_bss);
+	error = iwl_mac_ctxt_cmd(sc, in, IWL_FW_CTXT_ACTION_MODIFY,
+	    vap->iv_state == IEEE80211_S_RUN);
+	if (error != 0)
+		device_printf(sc->sc_dev, "failed to update MAC context "
+		    "(error %d)\n", error);
+	IWL_UNLOCK(sc);
+}
+
+/*
+ * Station state machine.
+ */
+
+static int
+iwl_auth(struct ieee80211vap *vap, struct iwl_softc *sc)
+{
+	struct ieee80211_node *ni = vap->iv_bss;
+	struct iwl_node *in = IWL_NODE(ni);
+	uint32_t duration;
+	int generation = sc->sc_generation, error;
+
+	IWL_LOCK_ASSERT(sc);
+
+	if (ni->ni_chan == IEEE80211_CHAN_ANYC)
+		return (EINVAL);
+
+	error = iwl_phy_ctxt_update(sc, &sc->sc_phyctxt[0], ni->ni_chan,
+	    1, 1, IEEE80211_HTINFO_2NDCHAN_NONE);
+	if (error != 0)
+		return (error);
+	in->in_phyctxt = &sc->sc_phyctxt[0];
+
+	error = iwl_mac_ctxt_cmd(sc, in, IWL_FW_CTXT_ACTION_ADD, 0);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not add MAC context (error %d)\n", error);
+		return (error);
+	}
+	sc->sc_flags |= IWL_FLAG_MAC_ACTIVE;
+
+	error = iwl_binding_cmd(sc, in, IWL_FW_CTXT_ACTION_ADD);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not add binding (error %d)\n", error);
+		goto rm_mac_ctxt;
+	}
+	sc->sc_flags |= IWL_FLAG_BINDING_ACTIVE;
+
+	in->tid_disable_ampdu = 0xffff;
+	error = iwl_add_sta_cmd(sc, in, 0);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not add sta (error %d)\n", error);
+		goto rm_binding;
+	}
+	sc->sc_flags |= IWL_FLAG_STA_ACTIVE;
+
+	/*
+	 * Prevent the FW from wandering off channel during association
+	 * by "protecting" the session with a time event.
+	 */
+	if (ni->ni_intval)
+		duration = ni->ni_intval * 2;
+	else
+		duration = IEEE80211_DUR_TU;
+	iwl_protect_session(sc, in, duration, ni->ni_intval / 2);
+
+	return (0);
+
+rm_binding:
+	if (generation == sc->sc_generation) {
+		iwl_binding_cmd(sc, in, IWL_FW_CTXT_ACTION_REMOVE);
+		sc->sc_flags &= ~IWL_FLAG_BINDING_ACTIVE;
+	}
+rm_mac_ctxt:
+	if (generation == sc->sc_generation) {
+		iwl_mac_ctxt_cmd(sc, in, IWL_FW_CTXT_ACTION_REMOVE, 0);
+		sc->sc_flags &= ~IWL_FLAG_MAC_ACTIVE;
+	}
+	return (error);
+}
+
+static int
+iwl_deauth(struct ieee80211vap *vap, struct iwl_softc *sc)
+{
+	struct iwl_node *in = IWL_NODE(vap->iv_bss);
+	int error;
+
+	IWL_LOCK_ASSERT(sc);
+
+	iwl_unprotect_session(sc, in);
+
+	if (sc->sc_flags & IWL_FLAG_STA_ACTIVE) {
+		(void)iwl_flush_sta(sc, in);
+		error = iwl_rm_sta_cmd(sc, in);
+		if (error != 0) {
+			device_printf(sc->sc_dev,
+			    "could not remove STA (error %d)\n", error);
+			return (error);
+		}
+		in->tid_disable_ampdu = 0xffff;
+		sc->sc_flags &= ~IWL_FLAG_STA_ACTIVE;
+		sc->sc_rx_ba_sessions = 0;
+		sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
+	}
+
+	if (sc->sc_flags & IWL_FLAG_BINDING_ACTIVE) {
+		error = iwl_binding_cmd(sc, in, IWL_FW_CTXT_ACTION_REMOVE);
+		if (error != 0) {
+			device_printf(sc->sc_dev,
+			    "could not remove binding (error %d)\n", error);
+			return (error);
+		}
+		sc->sc_flags &= ~IWL_FLAG_BINDING_ACTIVE;
+	}
+
+	if (sc->sc_flags & IWL_FLAG_MAC_ACTIVE) {
+		error = iwl_mac_ctxt_cmd(sc, in, IWL_FW_CTXT_ACTION_REMOVE, 0);
+		if (error != 0) {
+			device_printf(sc->sc_dev,
+			    "could not remove MAC context (error %d)\n", error);
+			return (error);
+		}
+		sc->sc_flags &= ~IWL_FLAG_MAC_ACTIVE;
+	}
+
+	/* Move the PHY context back to a 20 MHz default. */
+	if (in->in_phyctxt != NULL) {
+		(void)iwl_phy_ctxt_update(sc, in->in_phyctxt,
+		    in->in_phyctxt->channel, 1, 1,
+		    IEEE80211_HTINFO_2NDCHAN_NONE);
+		in->in_phyctxt = NULL;
+	}
+
+	return (0);
+}
+
+static int
+iwl_run(struct ieee80211vap *vap, struct iwl_softc *sc)
+{
+	struct ieee80211_node *ni = vap->iv_bss;
+	struct iwl_node *in = IWL_NODE(ni);
+	int error;
+
+	IWL_LOCK_ASSERT(sc);
+
+	if (in->in_phyctxt == NULL)
+		return (EINVAL);
+
+	/* Switch to the negotiated channel width and RX chains. */
+	if (ni->ni_flags & IEEE80211_NODE_HT) {
+		uint8_t chains = iwl_mimo_enabled(sc) ? 2 : 1;
+		uint8_t sco = IEEE80211_HTINFO_2NDCHAN_NONE;
+
+		if (IEEE80211_IS_CHAN_HT40U(ni->ni_chan))
+			sco = IEEE80211_HTINFO_2NDCHAN_ABOVE;
+		else if (IEEE80211_IS_CHAN_HT40D(ni->ni_chan))
+			sco = IEEE80211_HTINFO_2NDCHAN_BELOW;
+		error = iwl_phy_ctxt_update(sc, in->in_phyctxt, ni->ni_chan,
+		    chains, chains, sco);
+		if (error != 0)
+			return (error);
+	}
+
+	/* Update STA again to apply HT and VHT settings. */
+	error = iwl_add_sta_cmd(sc, in, 1);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not update STA (error %d)\n", error);
+		return (error);
+	}
+
+	/* We have now been assigned an associd by the AP. */
+	error = iwl_mac_ctxt_cmd(sc, in, IWL_FW_CTXT_ACTION_MODIFY, 1);
+	if (error != 0) {
+		device_printf(sc->sc_dev, "failed to update MAC\n");
+		return (error);
+	}
+
+	error = iwl_sf_config(sc, IWL_SF_FULL_ON);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not set sf full on (error %d)\n", error);
+		return (error);
+	}
+
+	error = iwl_allow_mcast(sc, in);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not allow mcast (error %d)\n", error);
+		return (error);
+	}
+
+	error = iwl_power_update_device(sc);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not send power command (error %d)\n", error);
+		return (error);
+	}
+
+	error = iwl_power_mac_update_mode(sc, in);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not update MAC power (error %d)\n", error);
+		return (error);
+	}
+
+	error = iwl_update_quotas(sc, in, 1);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not update quotas (error %d)\n", error);
+		return (error);
+	}
+
+	/* Pick an initial rate and program the link quality table. */
+	ieee80211_ratectl_node_init(ni);
+	ieee80211_ratectl_rate(ni, NULL, 0);
+	iwl_setrates(sc, in, 0);
+
+	return (0);
+}
+
+static int
+iwl_run_stop(struct ieee80211vap *vap, struct iwl_softc *sc)
+{
+	struct ieee80211_node *ni = vap->iv_bss;
+	struct iwl_node *in = IWL_NODE(ni);
+	int error, tid;
+
+	IWL_LOCK_ASSERT(sc);
+
+	/* Tear down RX block ack sessions. */
+	for (tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
+		if (ni->ni_rx_ampdu[tid].rxa_flags & IEEE80211_AGGR_RUNNING)
+			(void)iwl_sta_rx_agg(sc, in, tid, 0, 0, 0);
+	}
+	sc->sc_rx_ba_sessions = 0;
+	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
+
+	error = iwl_sf_config(sc, IWL_SF_INIT_OFF);
+	if (error != 0)
+		return (error);
+
+	(void)iwl_disable_beacon_filter(sc);
+
+	error = iwl_update_quotas(sc, in, 0);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not update quotas (error %d)\n", error);
+		return (error);
+	}
+
+	/* Mark station as disassociated. */
+	error = iwl_mac_ctxt_cmd(sc, in, IWL_FW_CTXT_ACTION_MODIFY, 0);
+	if (error != 0) {
+		device_printf(sc->sc_dev, "failed to update MAC\n");
+		return (error);
+	}
+
+	return (0);
+}
+
+static int
+iwl_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
+{
+	struct iwl_vap *ivp = IWL_VAP(vap);
+	struct ieee80211com *ic = vap->iv_ic;
+	struct iwl_softc *sc = ic->ic_softc;
+	enum ieee80211_state ostate = vap->iv_state;
+	int error = 0;
+
+	IWL_DPRINTF(sc, IWL_DEBUG_STATE, "%s -> %s\n",
+	    ieee80211_state_name[ostate], ieee80211_state_name[nstate]);
+
+	IEEE80211_UNLOCK(ic);
+	IWL_LOCK(sc);
+
+	if ((sc->sc_flags & IWL_FLAG_HW_INITED) == 0 &&
+	    nstate > IEEE80211_S_SCAN) {
+		/* Firmware is not running (rfkill, error, ...). */
+		IWL_UNLOCK(sc);
+		IEEE80211_LOCK(ic);
+		return (ENXIO);
+	}
+
+	if (ostate == IEEE80211_S_RUN && nstate != IEEE80211_S_RUN &&
+	    (sc->sc_flags & IWL_FLAG_HW_INITED))
+		(void)iwl_run_stop(vap, sc);
+
+	if (ostate >= IEEE80211_S_AUTH && nstate <= IEEE80211_S_INIT) {
+		/*
+		 * Let net80211 send the disassoc/deauth frame first, the
+		 * station must still exist in firmware for that.
+		 */
+		IWL_UNLOCK(sc);
+		IEEE80211_LOCK(ic);
+		error = ivp->iv_newstate(vap, nstate, arg);
+		IEEE80211_UNLOCK(ic);
+		IWL_LOCK(sc);
+		if (sc->sc_flags & IWL_FLAG_HW_INITED)
+			(void)iwl_deauth(vap, sc);
+		IWL_UNLOCK(sc);
+		IEEE80211_LOCK(ic);
+		return (error);
+	}
+
+	if (ostate >= IEEE80211_S_AUTH &&
+	    (nstate == IEEE80211_S_SCAN || nstate == IEEE80211_S_AUTH) &&
+	    (sc->sc_flags & IWL_FLAG_HW_INITED))
+		(void)iwl_deauth(vap, sc);
+
+	switch (nstate) {
+	case IEEE80211_S_INIT:
+	case IEEE80211_S_SCAN:
+		break;
+
+	case IEEE80211_S_AUTH:
+		error = iwl_auth(vap, sc);
+		if (error != 0) {
+			device_printf(sc->sc_dev,
+			    "could not move to auth state: %d\n", error);
+			(void)iwl_deauth(vap, sc);
+			IWL_UNLOCK(sc);
+			IEEE80211_LOCK(ic);
+			return (error);
+		}
+		break;
+
+	case IEEE80211_S_ASSOC:
+		break;
+
+	case IEEE80211_S_RUN:
+		error = iwl_run(vap, sc);
+		if (error != 0) {
+			device_printf(sc->sc_dev,
+			    "could not move to run state: %d\n", error);
+			IWL_UNLOCK(sc);
+			IEEE80211_LOCK(ic);
+			return (error);
+		}
+		break;
+
+	default:
+		break;
+	}
+
+	IWL_UNLOCK(sc);
+	IEEE80211_LOCK(ic);
+	return (ivp->iv_newstate(vap, nstate, arg));
+}
+
+static void
+iwl_bmiss_task(void *arg, int npending __unused)
+{
+	struct iwl_softc *sc = arg;
+
+	if (sc->sc_flags & IWL_FLAG_DETACHING)
+		return;
+	ieee80211_beacon_miss(&sc->sc_ic);
+}
+
+/*
+ * A-MPDU RX: net80211 does the reordering, the firmware only needs to
+ * know about the session so that it sends block acks.
+ */
+static int
+iwl_ampdu_rx_start(struct ieee80211_node *ni, struct ieee80211_rx_ampdu *rap,
+    int baparamset, int batimeout, int baseqctl)
+{
+	struct iwl_softc *sc = ni->ni_ic->ic_softc;
+	int tid;
+
+	tid = _IEEE80211_MASKSHIFT(baparamset, IEEE80211_BAPS_TID);
+	if (tid >= IWL_MAX_TID_COUNT)
+		return (EINVAL);
+
+	IWL_LOCK(sc);
+	if (sc->sc_rx_ba_sessions >= IWL_MAX_RX_BA_SESSIONS ||
+	    (sc->sc_flags & IWL_FLAG_STA_ACTIVE) == 0) {
+		IWL_UNLOCK(sc);
+		return (ENOSPC);
+	}
+	sc->sc_ba_ssn[tid] = _IEEE80211_MASKSHIFT(baseqctl,
+	    IEEE80211_BASEQ_START);
+	sc->sc_ba_winsize[tid] = _IEEE80211_MASKSHIFT(baparamset,
+	    IEEE80211_BAPS_BUFSIZ);
+	if (sc->sc_ba_winsize[tid] == 0 ||
+	    sc->sc_ba_winsize[tid] > IEEE80211_AGGR_BAWMAX)
+		sc->sc_ba_winsize[tid] = IEEE80211_AGGR_BAWMAX;
+	sc->sc_ba_start_tidmask |= (1 << tid);
+	sc->sc_ba_stop_tidmask &= ~(1 << tid);
+	taskqueue_enqueue(sc->sc_tq, &sc->sc_ba_task);
+	IWL_UNLOCK(sc);
+
+	return (sc->sc_ampdu_rx_start(ni, rap, baparamset, batimeout,
+	    baseqctl));
+}
+
+static void
+iwl_ampdu_rx_stop(struct ieee80211_node *ni, struct ieee80211_rx_ampdu *rap)
+{
+	struct iwl_softc *sc = ni->ni_ic->ic_softc;
+	int tid = rap - &ni->ni_rx_ampdu[0];
+
+	if (tid >= 0 && tid < IWL_MAX_TID_COUNT) {
+		IWL_LOCK(sc);
+		if (sc->sc_flags & IWL_FLAG_STA_ACTIVE) {
+			sc->sc_ba_stop_tidmask |= (1 << tid);
+			sc->sc_ba_start_tidmask &= ~(1 << tid);
+			taskqueue_enqueue(sc->sc_tq, &sc->sc_ba_task);
+		}
+		IWL_UNLOCK(sc);
+	}
+	sc->sc_ampdu_rx_stop(ni, rap);
+}
+
+static void
+iwl_ba_task(void *arg, int npending __unused)
+{
+	struct iwl_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211vap *vap;
+	struct iwl_node *in;
+	int tid, error;
+
+	IWL_LOCK(sc);
+	vap = TAILQ_FIRST(&ic->ic_vaps);
+	if (vap == NULL || vap->iv_bss == NULL ||
+	    (sc->sc_flags & IWL_FLAG_DETACHING) ||
+	    (sc->sc_flags & IWL_FLAG_STA_ACTIVE) == 0) {
+		sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
+		IWL_UNLOCK(sc);
+		return;
+	}
+	in = IWL_NODE(vap->iv_bss);
+	for (tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
+		if (sc->sc_ba_stop_tidmask & (1 << tid)) {
+			sc->sc_ba_stop_tidmask &= ~(1 << tid);
+			(void)iwl_sta_rx_agg(sc, in, tid, 0, 0, 0);
+		}
+		if (sc->sc_ba_start_tidmask & (1 << tid)) {
+			sc->sc_ba_start_tidmask &= ~(1 << tid);
+			error = iwl_sta_rx_agg(sc, in, tid, sc->sc_ba_ssn[tid],
+			    sc->sc_ba_winsize[tid], 1);
+			if (error != 0)
+				device_printf(sc->sc_dev, "could not start "
+				    "RX BA session for TID %d (error %d)\n",
+				    tid, error);
+		}
+	}
+	IWL_UNLOCK(sc);
+}
+
+/*
+ * Scanning: the firmware scans on its own and reports results as
+ * received beacons and probe responses.
+ */
+
+static void
+iwl_scan_start(struct ieee80211com *ic)
+{
+	struct ieee80211vap *vap = TAILQ_FIRST(&ic->ic_vaps);
+	struct iwl_softc *sc = ic->ic_softc;
+	int error;
+
+	IWL_LOCK(sc);
+	if ((sc->sc_flags & IWL_FLAG_HW_INITED) == 0) {
+		IWL_UNLOCK(sc);
+		ieee80211_cancel_scan(vap);
+		return;
+	}
+	if (sc->sc_flags & IWL_FLAG_SCANNING) {
+		/* This should not be possible */
+		device_printf(sc->sc_dev, "previous scan not completed\n");
+		IWL_UNLOCK(sc);
+		return;
+	}
+	error = iwl_umac_scan(sc);
+	if (error != 0) {
+		device_printf(sc->sc_dev, "could not initiate scan "
+		    "(error %d)\n", error);
+		IWL_UNLOCK(sc);
+		ieee80211_cancel_scan(vap);
+		return;
+	}
+	sc->sc_flags |= IWL_FLAG_SCANNING;
+	IWL_UNLOCK(sc);
+}
+
+static void
+iwl_scan_end(struct ieee80211com *ic)
+{
+	struct iwl_softc *sc = ic->ic_softc;
+	int ntries;
+
+	IWL_LOCK(sc);
+	if ((sc->sc_flags & IWL_FLAG_SCANNING) &&
+	    (sc->sc_flags & IWL_FLAG_HW_INITED)) {
+		/*
+		 * net80211 decided to end the scan early (e.g. the
+		 * user aborted it); stop the firmware scan too.
+		 */
+		if (iwl_umac_scan_abort(sc) == 0) {
+			for (ntries = 0; ntries < 10 &&
+			    (sc->sc_flags & IWL_FLAG_SCANNING); ntries++)
+				msleep(&sc->sc_flags, &sc->sc_mtx, 0,
+				    "iwlscan", hz / 10);
+		}
+		sc->sc_flags &= ~IWL_FLAG_SCANNING;
+	}
+	IWL_UNLOCK(sc);
+
+	/*
+	 * Make sure we don't race, if sc_es_task is still enqueued here.
+	 * This is to make sure that if we get SCAN_COMPLETE_UMAC
+	 * notification after we cancelled the scan, we don't call
+	 * ieee80211_scan_done() twice.
+	 */
+	taskqueue_cancel(ic->ic_tq, &sc->sc_es_task, NULL);
+}
+
+static void
+iwl_endscan_task(void *arg, int pending __unused)
+{
+	struct iwl_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211vap *vap = TAILQ_FIRST(&ic->ic_vaps);
+
+	if (vap != NULL)
+		ieee80211_scan_done(vap);
+}
+
+static void
+iwl_set_channel(struct ieee80211com *ic)
+{
+	/* The firmware switches channels (scan offload, PHY contexts). */
+}
+
+static void
+iwl_scan_curchan(struct ieee80211_scan_state *ss, unsigned long maxdwell)
+{
+}
+
+static void
+iwl_scan_mindwell(struct ieee80211_scan_state *ss)
+{
+}
+
+static void
+iwl_update_mcast(struct ieee80211com *ic)
+{
+	/* All multicast frames are passed up (see iwl_allow_mcast()). */
+}
+
+/*
+ * Transmit path.
+ */
+
+#define	TB0_SIZE	16
+
+static int
+iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211vap *vap = ni->ni_vap;
+	const struct ieee80211_txparam *tp = ni->ni_txparms;
+	struct iwl_tx_ring *ring;
+	struct iwl_tx_data *data;
+	struct iwl_tfd *desc;
+	struct iwl_device_cmd *cmd;
+	struct iwl_tx_cmd *tx;
+	struct ieee80211_frame *wh;
+	struct ieee80211_key *k = NULL;
+	struct mbuf *m1;
+	bus_dma_segment_t *seg, segs[IWL_MAX_SCATTER];
+	uint32_t flags, rate_flags;
+	u_int hdrlen;
+	uint8_t type, subtype, rate;
+	int i, totlen, error, pad, nsegs, ac, qid, use_lq;
+
+	IWL_LOCK_ASSERT(sc);
+
+	wh = mtod(m, struct ieee80211_frame *);
+	hdrlen = ieee80211_anyhdrsize(wh);
+	type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
+	subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+
+	/* Pick a TX queue: data by WME access category, others on VO. */
+	if (type == IEEE80211_FC0_TYPE_DATA)
+		ac = M_WME_GETAC(m);
+	else
+		ac = WME_AC_VO;
+	qid = IWL_DQA_MIN_MGMT_QUEUE + ac;
+	ring = &sc->txq[qid];
+	desc = &ring->desc[ring->cur];
+	data = &ring->data[ring->cur];
+
+	/* Choose a TX rate. */
+	use_lq = 0;
+	if (type != IEEE80211_FC0_TYPE_DATA || (m->m_flags & M_EAPOL) != 0)
+		rate = tp->mgmtrate;
+	else if (IEEE80211_IS_MULTICAST(wh->i_addr1))
+		rate = tp->mcastrate;
+	else if (tp->ucastrate != IEEE80211_FIXED_RATE_NONE &&
+	    (tp->ucastrate & IEEE80211_RATE_MCS) == 0)
+		rate = tp->ucastrate;
+	else {
+		/* Use the firmware's link quality table (rate control). */
+		rate = ieee80211_node_get_txrate_dot11rate(ni);
+		use_lq = (sc->sc_flags & IWL_FLAG_STA_ACTIVE) &&
+		    vap->iv_state == IEEE80211_S_RUN;
+		if (!use_lq)
+			rate = tp->mgmtrate;
+	}
+
+	/* net80211 leaves sequence numbering to us (SEQNO_OFFLOAD). */
+	if ((m->m_flags & M_AMPDU_MPDU) == 0)
+		ieee80211_output_seqno_assign(ni, -1, m);
+
+	/* Encrypt the frame if need be. */
+	if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
+		/* Retrieve key for TX && do software encryption. */
+		k = ieee80211_crypto_encap(ni, m);
+		if (k == NULL) {
+			m_freem(m);
+			return (ENOBUFS);
+		}
+		/* 802.11 header may have moved. */
+		wh = mtod(m, struct ieee80211_frame *);
+	}
+
+	if (ieee80211_radiotap_active_vap(vap)) {
+		struct iwl_tx_radiotap_header *tap = &sc->sc_txtap;
+
+		tap->wt_flags = 0;
+		tap->wt_chan_freq = htole16(ni->ni_chan->ic_freq);
+		tap->wt_chan_flags = htole16(ni->ni_chan->ic_flags);
+		tap->wt_rate = rate;
+		if (k != NULL)
+			tap->wt_flags |= IEEE80211_RADIOTAP_F_WEP;
+		ieee80211_radiotap_tx(vap, m);
+	}
+
+	totlen = m->m_pkthdr.len;
+
+	cmd = &ring->cmd[ring->cur];
+	memset(cmd, 0, sizeof(cmd->hdr) + sizeof(*tx));
+	cmd->hdr.code = IWL_TX_CMD;
+	cmd->hdr.flags = 0;
+	cmd->hdr.qid = ring->qid;
+	cmd->hdr.idx = ring->cur;
+
+	tx = (void *)cmd->data;
+
+	tx->rts_retry_limit = IWL_RTS_DFAULT_RETRY_LIMIT;
+	if (type == IEEE80211_FC0_TYPE_MGT)
+		tx->data_retry_limit = IWL_MGMT_DFAULT_RETRY_LIMIT;
+	else
+		tx->data_retry_limit = IWL_DEFAULT_TX_RETRY;
+
+	flags = 0;
+	if (!IEEE80211_IS_MULTICAST(wh->i_addr1))
+		flags |= IWL_TX_CMD_FLG_ACK;
+
+	if (type == IEEE80211_FC0_TYPE_DATA &&
+	    !IEEE80211_IS_MULTICAST(wh->i_addr1) &&
+	    (totlen + IEEE80211_CRC_LEN > vap->iv_rtsthreshold ||
+	    (ic->ic_flags & IEEE80211_F_USEPROT)))
+		flags |= IWL_TX_CMD_FLG_PROT_REQUIRE;
+
+	tx->sta_id = IWL_STATION_ID;
+
+	if (type == IEEE80211_FC0_TYPE_MGT) {
+		if (subtype == IEEE80211_FC0_SUBTYPE_ASSOC_REQ ||
+		    subtype == IEEE80211_FC0_SUBTYPE_REASSOC_REQ)
+			tx->pm_frame_timeout = htole16(IWL_PM_FRAME_ASSOC);
+		else if (subtype == IEEE80211_FC0_SUBTYPE_ACTION)
+			tx->pm_frame_timeout = htole16(IWL_PM_FRAME_NONE);
+		else
+			tx->pm_frame_timeout = htole16(IWL_PM_FRAME_MGMT);
+	} else
+		tx->pm_frame_timeout = htole16(IWL_PM_FRAME_NONE);
+
+	if (hdrlen & 3) {
+		/* First segment length must be a multiple of 4. */
+		flags |= IWL_TX_CMD_FLG_MH_PAD;
+		tx->offload_assist |= htole16(IWL_TX_CMD_OFFLD_PAD);
+		pad = 4 - (hdrlen & 3);
+	} else
+		pad = 0;
+
+	if (use_lq) {
+		/* Start at the first entry of the LQ table. */
+		tx->initial_rate_index = 0;
+		flags |= IWL_TX_CMD_FLG_STA_RATE;
+		tx->rate_n_flags = 0;
+	} else {
+		int ridx;
+
+		/* Fixed legacy rate. */
+		for (ridx = 0; ridx < 12; ridx++) {
+			static const uint8_t r[] = { 2, 4, 11, 22, 12, 18, 24,
+			    36, 48, 72, 96, 108 };
+			if (r[ridx] == (rate & IEEE80211_RATE_VAL))
+				break;
+		}
+		if (ridx == 12)
+			ridx = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ? 4 : 0;
+		{
+			static const uint8_t plcp[] = {
+				IWL_RATE_1M_PLCP, IWL_RATE_2M_PLCP,
+				IWL_RATE_5M_PLCP, IWL_RATE_11M_PLCP,
+				IWL_RATE_6M_PLCP, IWL_RATE_9M_PLCP,
+				IWL_RATE_12M_PLCP, IWL_RATE_18M_PLCP,
+				IWL_RATE_24M_PLCP, IWL_RATE_36M_PLCP,
+				IWL_RATE_48M_PLCP, IWL_RATE_54M_PLCP,
+			};
+			rate_flags = iwl_valid_siso_ant_rate_mask(sc);
+			if (ridx < 4)
+				rate_flags |= IWL_RATE_MCS_CCK_MSK;
+			tx->rate_n_flags = htole32(rate_flags | plcp[ridx]);
+		}
+	}
+
+	tx->len = htole16(totlen);
+	tx->tid_tspec = (type == IEEE80211_FC0_TYPE_DATA) ?
+	    IWL_TID_NON_QOS : IWL_MAX_TID_COUNT;
+	tx->life_time = htole32(IWL_TX_CMD_LIFE_TIME_INFINITE);
+
+	/* Set physical address of "scratch area". */
+	tx->dram_lsb_ptr = htole32(data->cmd_paddr +
+	    sizeof(struct iwl_cmd_header) +
+	    offsetof(struct iwl_tx_cmd, scratch));
+	tx->dram_msb_ptr = iwl_get_dma_hi_addr(data->cmd_paddr);
+
+	/* Copy 802.11 header in TX command. */
+	memcpy((uint8_t *)tx + sizeof(*tx), wh, hdrlen);
+
+	/* The sequence number was assigned by net80211. */
+	flags |= IWL_TX_CMD_FLG_BT_DIS | IWL_TX_CMD_FLG_SEQ_CTL;
+
+	tx->sec_ctl = 0;
+	tx->tx_flags |= htole32(flags);
+
+	/* Trim 802.11 header. */
+	m_adj(m, hdrlen);
+	error = bus_dmamap_load_mbuf_sg(ring->data_dmat, data->map, m,
+	    segs, &nsegs, BUS_DMA_NOWAIT);
+	if (error != 0) {
+		if (error != EFBIG) {
+			device_printf(sc->sc_dev,
+			    "can't map mbuf (error %d)\n", error);
+			m_freem(m);
+			return (error);
+		}
+		/* Too many DMA segments, linearize mbuf. */
+		m1 = m_collapse(m, M_NOWAIT, IWL_MAX_SCATTER - 2);
+		if (m1 == NULL) {
+			device_printf(sc->sc_dev,
+			    "%s: could not defrag mbuf\n", __func__);
+			m_freem(m);
+			return (ENOBUFS);
+		}
+		m = m1;
+
+		error = bus_dmamap_load_mbuf_sg(ring->data_dmat, data->map, m,
+		    segs, &nsegs, BUS_DMA_NOWAIT);
+		if (error != 0) {
+			device_printf(sc->sc_dev,
+			    "can't map mbuf (error %d)\n", error);
+			m_freem(m);
+			return (error);
+		}
+	}
+	data->m = m;
+	data->ni = ni;
+	data->totlen = totlen;
+	data->txrate = use_lq ? rate : 0;
+
+	/* Fill TX descriptor. */
+	memset(desc, 0, sizeof(*desc));
+	desc->num_tbs = 2 + nsegs;
+
+	desc->tbs[0].lo = htole32(data->cmd_paddr);
+	desc->tbs[0].hi_n_len = htole16(iwl_get_dma_hi_addr(data->cmd_paddr) |
+	    (TB0_SIZE << 4));
+	desc->tbs[1].lo = htole32(data->cmd_paddr + TB0_SIZE);
+	desc->tbs[1].hi_n_len = htole16(iwl_get_dma_hi_addr(data->cmd_paddr) |
+	    ((sizeof(struct iwl_cmd_header) + sizeof(*tx) +
+	    hdrlen + pad - TB0_SIZE) << 4));
+
+	/* Other DMA segments are for data payload. */
+	for (i = 0; i < nsegs; i++) {
+		seg = &segs[i];
+		desc->tbs[i + 2].lo = htole32(seg->ds_addr);
+		desc->tbs[i + 2].hi_n_len =
+		    htole16(iwl_get_dma_hi_addr(seg->ds_addr) |
+		    (seg->ds_len << 4));
+	}
+
+	bus_dmamap_sync(ring->data_dmat, data->map, BUS_DMASYNC_PREWRITE);
+	bus_dmamap_sync(ring->cmd_dma.tag, ring->cmd_dma.map,
+	    BUS_DMASYNC_PREWRITE);
+	bus_dmamap_sync(ring->desc_dma.tag, ring->desc_dma.map,
+	    BUS_DMASYNC_PREWRITE);
+
+	iwl_update_sched(sc, ring->qid, ring->cur, tx->sta_id, totlen);
+
+	/* Kick TX ring. */
+	ring->cur = (ring->cur + 1) % IWL_TX_RING_COUNT;
+	IWL_WRITE(sc, IWL_HBUS_TARG_WRPTR, ring->qid << 8 | ring->cur);
+
+	/* Mark TX ring as full if we reach a certain threshold. */
+	if (++ring->queued > IWL_TX_RING_HIMARK)
+		sc->qfullmsk |= 1 << ring->qid;
+
+	return (0);
+}
+
+static void
+iwl_start(struct iwl_softc *sc)
+{
+	struct ieee80211_node *ni;
+	struct mbuf *m;
+
+	IWL_LOCK_ASSERT(sc);
+
+	while (sc->qfullmsk == 0 && (m = mbufq_dequeue(&sc->sc_snd)) != NULL) {
+		ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
+		if (iwl_tx(sc, m, ni) != 0) {
+			if_inc_counter(ni->ni_vap->iv_ifp,
+			    IFCOUNTER_OERRORS, 1);
+			ieee80211_free_node(ni);
+			continue;
+		}
+		sc->sc_tx_timer = 15;
+	}
+}
+
+static int
+iwl_transmit(struct ieee80211com *ic, struct mbuf *m)
+{
+	struct iwl_softc *sc = ic->ic_softc;
+	int error;
+
+	IWL_LOCK(sc);
+	if ((sc->sc_flags & IWL_FLAG_HW_INITED) == 0) {
+		IWL_UNLOCK(sc);
+		return (ENXIO);
+	}
+	error = mbufq_enqueue(&sc->sc_snd, m);
+	if (error != 0) {
+		IWL_UNLOCK(sc);
+		return (error);
+	}
+	iwl_start(sc);
+	IWL_UNLOCK(sc);
+	return (0);
+}
+
+static int
+iwl_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
+    const struct ieee80211_bpf_params *params)
+{
+	struct ieee80211com *ic = ni->ni_ic;
+	struct iwl_softc *sc = ic->ic_softc;
+	int error;
+
+	IWL_LOCK(sc);
+	/* prevent management frames from being sent if we're not ready */
+	if ((sc->sc_flags & IWL_FLAG_HW_INITED) == 0) {
+		IWL_UNLOCK(sc);
+		m_freem(m);
+		return (ENETDOWN);
+	}
+	if (sc->qfullmsk != 0) {
+		IWL_UNLOCK(sc);
+		m_freem(m);
+		return (ENOBUFS);
+	}
+	error = iwl_tx(sc, m, ni);
+	if (error == 0)
+		sc->sc_tx_timer = 15;
+	IWL_UNLOCK(sc);
+	return (error);
+}
+
+/* TX status notification. */
+static void
+iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
+{
+	struct iwl_tx_resp *tx_resp = (void *)pkt->data;
+	struct ieee80211_ratectl_tx_status txs;
+	struct iwl_tx_ring *ring;
+	struct iwl_tx_data *txd;
+	struct ieee80211_node *ni;
+	struct iwl_node *in;
+	struct mbuf *m;
+	int idx, qid, qmsk, status, ok;
+
+	qid = pkt->hdr.qid & ~0x80;
+	idx = pkt->hdr.idx;
+	if (qid < IWL_DQA_MIN_MGMT_QUEUE || qid >= nitems(sc->txq))
+		return;
+	if (iwl_rx_packet_payload_len(pkt) < sizeof(*tx_resp) ||
+	    tx_resp->frame_count != 1)
+		return;
+
+	ring = &sc->txq[qid];
+	txd = &ring->data[idx];
+	if (txd->m == NULL)
+		return;
+
+	sc->sc_tx_timer = 0;
+
+	status = le16toh(tx_resp->status.status) & IWL_TX_STATUS_MSK;
+	ok = (status == IWL_TX_STATUS_SUCCESS ||
+	    status == IWL_TX_STATUS_DIRECT_DONE);
+
+	ni = txd->ni;
+	in = IWL_NODE(ni);
+	m = txd->m;
+
+	/* Update rate control statistics for frames sent via LQ table. */
+	if (txd->txrate != 0 && ni != NULL &&
+	    txd->txrate == ieee80211_node_get_txrate_dot11rate(ni)) {
+		memset(&txs, 0, sizeof(txs));
+		txs.flags = IEEE80211_RATECTL_STATUS_LONG_RETRY |
+		    IEEE80211_RATECTL_STATUS_SHORT_RETRY;
+		txs.long_retries = tx_resp->failure_frame;
+		txs.short_retries = tx_resp->failure_rts;
+		if (ok)
+			txs.status = IEEE80211_RATECTL_TX_SUCCESS;
+		else if (status == IWL_TX_STATUS_FAIL_SHORT_LIMIT)
+			txs.status = IEEE80211_RATECTL_TX_FAIL_SHORT;
+		else if (status == IWL_TX_STATUS_FAIL_LONG_LIMIT)
+			txs.status = IEEE80211_RATECTL_TX_FAIL_LONG;
+		else if (status == IWL_TX_STATUS_FAIL_LIFE_EXPIRE)
+			txs.status = IEEE80211_RATECTL_TX_FAIL_EXPIRED;
+		else
+			txs.status = IEEE80211_RATECTL_TX_FAIL_UNSPECIFIED;
+		ieee80211_ratectl_tx_complete(ni, &txs);
+		ieee80211_ratectl_rate(ni, NULL, 0);
+		if (ieee80211_node_get_txrate_dot11rate(ni) != in->in_lq_rate &&
+		    (sc->sc_flags & IWL_FLAG_STA_ACTIVE))
+			iwl_setrates(sc, in, 1);
+	}
+
+	bus_dmamap_sync(ring->data_dmat, txd->map, BUS_DMASYNC_POSTWRITE);
+	bus_dmamap_unload(ring->data_dmat, txd->map);
+	txd->m = NULL;
+	txd->ni = NULL;
+
+	ieee80211_tx_complete(ni, m, !ok);
+
+	qmsk = 1 << qid;
+	if (ring->queued > 0)
+		ring->queued--;
+	if (ring->queued == 0)
+		wakeup(ring);
+	if (ring->queued < IWL_TX_RING_LOMARK && (sc->qfullmsk & qmsk) != 0) {
+		sc->qfullmsk &= ~qmsk;
+		if (sc->qfullmsk == 0)
+			iwl_start(sc);
+	}
+}
+
+/*
+ * Receive path.
+ */
+
+static int
+iwl_rxmq_get_signal_strength(const struct iwl_rx_mpdu_desc *desc)
+{
+	int energy_a, energy_b;
+
+	energy_a = desc->v1.energy_a;
+	energy_b = desc->v1.energy_b;
+	energy_a = energy_a ? -energy_a : -256;
+	energy_b = energy_b ? -energy_b : -256;
+	return (MAX(energy_a, energy_b));
+}
+
+static uint8_t
+iwl_plcp2rate(uint32_t rate_n_flags)
+{
+	if (rate_n_flags & IWL_RATE_MCS_HT_MSK)
+		return (IEEE80211_RATE_MCS |
+		    (rate_n_flags & IWL_RATE_HT_MCS_INDEX_MSK));
+	if (rate_n_flags & IWL_RATE_MCS_CCK_MSK) {
+		switch (rate_n_flags & 0xff) {
+		case IWL_RATE_1M_PLCP:	return (2);
+		case IWL_RATE_2M_PLCP:	return (4);
+		case IWL_RATE_5M_PLCP:	return (11);
+		case IWL_RATE_11M_PLCP:	return (22);
+		}
+		return (0);
+	}
+	switch (rate_n_flags & 0xff) {
+	case IWL_RATE_6M_PLCP:	return (12);
+	case IWL_RATE_9M_PLCP:	return (18);
+	case IWL_RATE_12M_PLCP:	return (24);
+	case IWL_RATE_18M_PLCP:	return (36);
+	case IWL_RATE_24M_PLCP:	return (48);
+	case IWL_RATE_36M_PLCP:	return (72);
+	case IWL_RATE_48M_PLCP:	return (96);
+	case IWL_RATE_54M_PLCP:	return (108);
+	}
+	return (0);
+}
+
+/* Undo the address swap the hardware applies to deaggregated A-MSDUs. */
+static void
+iwl_flip_address(uint8_t *addr)
+{
+	int i;
+	uint8_t mac_addr[IEEE80211_ADDR_LEN];
+
+	for (i = 0; i < IEEE80211_ADDR_LEN; i++)
+		mac_addr[i] = addr[IEEE80211_ADDR_LEN - i - 1];
+	IEEE80211_ADDR_COPY(addr, mac_addr);
+}
+
+/*
+ * Turn an RX_MPDU packet into an 802.11 frame for net80211.  'm' holds
+ * the frame starting at the descriptor; it is consumed.
+ */
+static void
+iwl_rx_mpdu_mq(struct iwl_softc *sc, struct mbuf *m, size_t maxlen,
+    struct mbufq *ml)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211vap *vap = TAILQ_FIRST(&ic->ic_vaps);
+	struct ieee80211_rx_stats rxs;
+	struct iwl_rx_mpdu_desc *desc;
+	struct ieee80211_frame *wh;
+	uint32_t len, hdrlen, rate_n_flags;
+	uint16_t phy_info, status;
+	uint8_t chan;
+	int rssi;
+
+	desc = mtod(m, struct iwl_rx_mpdu_desc *);
+	status = le16toh(desc->status);
+
+	if (!(status & IWL_RX_MPDU_RES_STATUS_CRC_OK) ||
+	    !(status & IWL_RX_MPDU_RES_STATUS_OVERRUN_OK)) {
+		IWL_DPRINTF(sc, IWL_DEBUG_RECV, "bad CRC or FIFO: 0x%04x\n",
+		    status);
+		goto drop;
+	}
+
+	len = le16toh(desc->mpdu_len);
+	if (len < sizeof(struct ieee80211_frame_ack) ||
+	    len > maxlen - sizeof(*desc)) {
+		IWL_DPRINTF(sc, IWL_DEBUG_RECV, "bad frame length %u\n", len);
+		goto drop;
+	}
+
+	phy_info = le16toh(desc->phy_info);
+	rate_n_flags = le32toh(desc->v1.rate_n_flags);
+	chan = desc->v1.channel;
+
+	m_adj(m, sizeof(*desc));
+	m->m_pkthdr.len = m->m_len = len;
+	wh = mtod(m, struct ieee80211_frame *);
+
+	/* Account for padding following the frame header. */
+	if (desc->mac_flags2 & IWL_RX_MPDU_MFLG2_PAD) {
+		int type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
+
+		if (type == IEEE80211_FC0_TYPE_CTL) {
+			switch (wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK) {
+			case IEEE80211_FC0_SUBTYPE_CTS:
+			case IEEE80211_FC0_SUBTYPE_ACK:
+				hdrlen = sizeof(struct ieee80211_frame_ack);
+				break;
+			default:
+				hdrlen = sizeof(struct ieee80211_frame_min);
+				break;
+			}
+		} else
+			hdrlen = ieee80211_hdrsize(wh);
+
+		if ((status & IWL_RX_MPDU_RES_STATUS_SEC_ENC_MSK) ==
+		    IWL_RX_MPDU_RES_STATUS_SEC_CCM_ENC) {
+			/* Padding is inserted after the IV. */
+			hdrlen += IEEE80211_WEP_IVLEN + IEEE80211_WEP_KIDLEN +
+			    IEEE80211_WEP_CRCLEN;
+		}
+		if (hdrlen + 2 > len)
+			goto drop;
+		memmove(mtodo(m, 2), mtod(m, void *), hdrlen);
+		m_adj(m, 2);
+		wh = mtod(m, struct ieee80211_frame *);
+		len -= 2;
+	}
+
+	memset(&rxs, 0, sizeof(rxs));
+
+	/*
+	 * Hardware de-aggregates A-MSDUs and copies the same MAC header
+	 * in place for each subframe.  But it leaves the 'A-MSDU present'
+	 * bit set in the frame header.  We need to clear this bit ourselves
+	 * and tell net80211 about the batch.
+	 */
+	if (desc->mac_flags2 & IWL_RX_MPDU_MFLG2_AMSDU) {
+		if (IEEE80211_QOS_HAS_SEQ(wh)) {
+			uint8_t *qos = ieee80211_getqos(wh);
+
+			qos[0] &= ~IEEE80211_QOS_AMSDU;
+			/* HW reverses addr3 (and addr4). */
+			iwl_flip_address(wh->i_addr3);
+			if (IEEE80211_IS_DSTODS(wh))
+				iwl_flip_address(
+				    ((struct ieee80211_frame_addr4 *)wh)->i_addr4);
+		}
+		rxs.c_pktflags |= IEEE80211_RX_F_AMSDU;
+		if ((desc->amsdu_info & IWL_RX_MPDU_AMSDU_LAST_SUBFRAME) == 0)
+			rxs.c_pktflags |= IEEE80211_RX_F_AMSDU_MORE;
+	}
+
+	rssi = iwl_rxmq_get_signal_strength(desc);
+	rssi = MAX(rssi, IWL_MIN_DBM);
+
+	rxs.r_flags |= IEEE80211_R_IEEE | IEEE80211_R_FREQ | IEEE80211_R_BAND;
+	rxs.r_flags |= IEEE80211_R_NF | IEEE80211_R_RSSI;
+	rxs.r_flags |= IEEE80211_R_TSF64 | IEEE80211_R_TSF_START;
+	rxs.c_ieee = chan;
+	rxs.c_band = (chan <= 14) ? IEEE80211_CHAN_2GHZ : IEEE80211_CHAN_5GHZ;
+	rxs.c_freq = ieee80211_ieee2mhz(chan, rxs.c_band);
+	rxs.c_rx_tsf = le64toh(desc->v1.tsf_on_air_rise);
+	/* net80211 wants RSSI in 0.5 dB units relative to the noise floor. */
+	rxs.c_rssi = (rssi - sc->sc_noise) * 2;
+	rxs.c_nf = sc->sc_noise;
+	rxs.c_rate = iwl_plcp2rate(rate_n_flags);
+	if (rate_n_flags & IWL_RATE_MCS_HT_MSK) {
+		rxs.c_pktflags |= IEEE80211_RX_F_HT;
+		if (rate_n_flags & IWL_RATE_MCS_SGI_MSK)
+			rxs.c_pktflags |= IEEE80211_RX_F_SHORTGI;
+	} else if (rate_n_flags & IWL_RATE_MCS_CCK_MSK)
+		rxs.c_pktflags |= IEEE80211_RX_F_CCK;
+	else
+		rxs.c_pktflags |= IEEE80211_RX_F_OFDM;
+	if (ieee80211_add_rx_params(m, &rxs) == 0)
+		goto drop;
+
+	if (vap != NULL && ieee80211_radiotap_active_vap(vap)) {
+		struct iwl_rx_radiotap_header *tap = &sc->sc_rxtap;
+
+		tap->wr_flags = 0;
+		if (phy_info & IWL_RX_MPDU_PHY_SHORT_PREAMBLE)
+			tap->wr_flags |= IEEE80211_RADIOTAP_F_SHORTPRE;
+		tap->wr_chan_freq = htole16(rxs.c_freq);
+		tap->wr_chan_flags = htole16(ic->ic_curchan->ic_flags);
+		tap->wr_dbm_antsignal = (int8_t)rssi;
+		tap->wr_dbm_antnoise = (int8_t)sc->sc_noise;
+		tap->wr_tsft = htole64(rxs.c_rx_tsf);
+		tap->wr_rate = rxs.c_rate;
+	}
+
+	(void)mbufq_enqueue(ml, m);
+	return;
+
+drop:
+	counter_u64_add(ic->ic_ierrors, 1);
+	m_freem(m);
+}
+
+static int
+iwl_rx_pkt_valid(const struct iwl_rx_packet *pkt)
+{
+	int qid, idx, code;
+
+	qid = pkt->hdr.qid & ~0x80;
+	idx = pkt->hdr.idx;
+	code = IWL_WIDE_ID(pkt->hdr.flags, pkt->hdr.code);
+
+	return (!(qid == 0 && idx == 0 && code == 0) &&
+	    pkt->len_n_flags != htole32(IWL_FH_RSCSR_FRAME_INVALID));
+}
+
+static void
+iwl_rx_alive(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
+{
+	const struct iwl_lmac_alive *lmac;
+	const struct iwl_umac_alive *umac;
+	uint32_t len = iwl_rx_packet_payload_len(pkt);
+	uint16_t status;
+
+	if (len == sizeof(struct iwl_alive_ntf_v3)) {
+		struct iwl_alive_ntf_v3 *a = (void *)pkt->data;
+		status = le16toh(a->status);
+		lmac = &a->lmac_data;
+		umac = &a->umac_data;
+	} else if (len == sizeof(struct iwl_alive_ntf_v4)) {
+		struct iwl_alive_ntf_v4 *a = (void *)pkt->data;
+		status = le16toh(a->status);
+		lmac = &a->lmac_data[0];
+		umac = &a->umac_data;
+	} else {
+		device_printf(sc->sc_dev, "unexpected ALIVE size %u\n", len);
+		sc->sc_uc_ok = 0;
+		sc->sc_uc_intr = 1;
+		wakeup(&sc->sc_uc_intr);
+		return;
+	}
+
+	sc->sc_uc_error_event_table = le32toh(lmac->error_event_table_ptr);
+	sc->sc_uc_log_event_table = le32toh(lmac->log_event_table_ptr);
+	sc->sched_base = le32toh(lmac->scd_base_ptr);
+	sc->sc_uc_umac_error_event_table = le32toh(umac->error_info_addr);
+	sc->sc_uc_ok = (status == IWL_ALIVE_STATUS_OK);
+	IWL_DPRINTF(sc, IWL_DEBUG_FW, "alive: status 0x%x, lmac %u.%u, "
+	    "umac %u.%u\n", status, le32toh(lmac->ucode_major),
+	    le32toh(lmac->ucode_minor), le32toh(umac->umac_major),
+	    le32toh(umac->umac_minor));
+
+	sc->sc_uc_intr = 1;
+	wakeup(&sc->sc_uc_intr);
+}
+
+/*
+ * Process one receive buffer.  It holds one or more packets: command
+ * responses, notifications and received frames.
+ */
+void
+iwl_rx_pkt(struct iwl_softc *sc, struct iwl_rx_data *data, struct mbufq *ml)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct iwl_rx_ring *ring = &sc->rxq;
+	struct iwl_rx_packet *pkt, *nextpkt;
+	uint32_t offset = 0, nextoff = 0, len;
+	struct mbuf *m0, *m;
+	const size_t minsz = sizeof(pkt->len_n_flags) + sizeof(pkt->hdr);
+	int qid, idx, code;
+
+	bus_dmamap_sync(ring->data_dmat, data->map, BUS_DMASYNC_POSTREAD);
+
+	m0 = data->m;
+	while (m0 != NULL && offset + minsz < IWL_RBUF_SIZE) {
+		pkt = (struct iwl_rx_packet *)(mtod(m0, uint8_t *) + offset);
+		qid = pkt->hdr.qid;
+		idx = pkt->hdr.idx;
+
+		code = IWL_WIDE_ID(pkt->hdr.flags, pkt->hdr.code);
+
+		if (!iwl_rx_pkt_valid(pkt))
+			break;
+
+		len = sizeof(pkt->len_n_flags) + iwl_rx_packet_len(pkt);
+		if (len < minsz || len > (IWL_RBUF_SIZE - offset))
+			break;
+		nextoff = offset + roundup(len, IWL_FH_RSCSR_FRAME_ALIGN);
+
+		IWL_DPRINTF(sc, IWL_DEBUG_NOTIF,
+		    "rx packet qid=%d idx=%d code=0x%x len=%u\n",
+		    qid & ~0x80, idx, code, len);
+
+		/* Hand command responses to the waiting thread. */
+		if (!(qid & 0x80) && (qid & ~0x80) == sc->cmdqid &&
+		    sc->sc_cmd_resp_pkt[idx] != NULL) {
+			size_t pkt_len = len;
+
+			if ((pkt->hdr.flags & IWL_CMD_FAILED_MSK) ||
+			    pkt_len < sizeof(*pkt) ||
+			    pkt_len > sc->sc_cmd_resp_len[idx]) {
+				free(sc->sc_cmd_resp_pkt[idx], M_DEVBUF);
+				sc->sc_cmd_resp_pkt[idx] = NULL;
+			} else
+				memcpy(sc->sc_cmd_resp_pkt[idx], pkt, pkt_len);
+		}
+
+		switch (code) {
+		case IWL_REPLY_RX_MPDU_CMD: {
+			size_t maxlen = IWL_RBUF_SIZE - offset - minsz;
+
+			nextpkt = (struct iwl_rx_packet *)
+			    (mtod(m0, uint8_t *) + nextoff);
+			if (nextoff + minsz >= IWL_RBUF_SIZE ||
+			    !iwl_rx_pkt_valid(nextpkt)) {
+				/*
+				 * Last packet in this buffer: hand the whole
+				 * buffer to net80211 if we can replace it in
+				 * the RX ring.
+				 */
+				if (iwl_rx_addbuf(sc, ring->cur) == 0) {
+					m_adj(m0, offset + minsz);
+					iwl_rx_mpdu_mq(sc, m0, maxlen, ml);
+					m0 = NULL; /* stack owns m0 now */
+					break;
+				}
+			}
+			/* Copy the frame out of the receive buffer. */
+			m = m_get2(len - minsz, M_NOWAIT, MT_DATA, M_PKTHDR);
+			if (m == NULL) {
+				counter_u64_add(ic->ic_ierrors, 1);
+				break;
+			}
+			memcpy(mtod(m, void *), pkt->data, len - minsz);
+			m->m_len = m->m_pkthdr.len = len - minsz;
+			iwl_rx_mpdu_mq(sc, m, len - minsz, ml);
+			break;
+		}
+
+		case IWL_TX_CMD:
+			iwl_rx_tx_cmd(sc, pkt);
+			break;
+
+		case IWL_BA_NOTIF:
+		case IWL_FRAME_RELEASE:
+		case IWL_BAR_FRAME_RELEASE:
+			/* No TX aggregation; reordering done by net80211. */
+			break;
+
+		case IWL_MISSED_BEACONS_NOTIFICATION: {
+			struct iwl_missed_beacons_notif *resp = (void *)pkt->data;
+			struct ieee80211vap *vap = TAILQ_FIRST(&ic->ic_vaps);
+			uint32_t missed;
+
+			if (iwl_rx_packet_payload_len(pkt) < sizeof(*resp))
+				break;
+			missed = le32toh(resp->consec_missed_beacons_since_last_rx);
+			if (vap != NULL && vap->iv_state == IEEE80211_S_RUN &&
+			    (ic->ic_flags & IEEE80211_F_SCAN) == 0 &&
+			    missed > vap->iv_bmissthreshold)
+				taskqueue_enqueue(sc->sc_tq, &sc->sc_bmiss_task);
+			break;
+		}
+
+		case IWL_MFUART_LOAD_NOTIFICATION:
+			break;
+
+		case IWL_ALIVE:
+			iwl_rx_alive(sc, pkt);
+			break;
+
+		case IWL_CALIB_RES_NOTIF_PHY_DB: {
+			struct iwl_calib_res_notif_phy_db *phy_db_notif;
+
+			phy_db_notif = (void *)pkt->data;
+			if (iwl_phy_db_set_section(sc, phy_db_notif,
+			    iwl_rx_packet_payload_len(pkt)) != 0)
+				device_printf(sc->sc_dev,
+				    "could not store PHY DB section\n");
+			sc->sc_init_complete |= IWL_CALIB_COMPLETE;
+			wakeup(&sc->sc_init_complete);
+			break;
+		}
+
+		case IWL_INIT_COMPLETE_NOTIF:
+			sc->sc_init_complete |= IWL_INIT_COMPLETE;
+			wakeup(&sc->sc_init_complete);
+			break;
+
+		case IWL_STATISTICS_NOTIFICATION:
+			break;
+
+		case IWL_MCC_CHUB_UPDATE_CMD: {
+			struct iwl_mcc_chub_notif *notif = (void *)pkt->data;
+
+			if (iwl_rx_packet_payload_len(pkt) < sizeof(*notif))
+				break;
+			IWL_DPRINTF(sc, IWL_DEBUG_NOTIF,
+			    "firmware regulatory domain '%c%c'\n",
+			    (le16toh(notif->mcc) & 0xff00) >> 8,
+			    le16toh(notif->mcc) & 0xff);
+			break;
+		}
+
+		case IWL_WIDE_ID(IWL_PHY_OPS_GROUP, IWL_CT_KILL_NOTIFICATION): {
+			struct iwl_ct_kill_notif *notif = (void *)pkt->data;
+
+			device_printf(sc->sc_dev, "device at critical "
+			    "temperature (%u degC), stopping device\n",
+			    le16toh(notif->temperature));
+			sc->sc_flags |= IWL_FLAG_HW_ERR;
+			taskqueue_enqueue(sc->sc_tq, &sc->sc_restart_task);
+			break;
+		}
+
+		case IWL_SCAN_ITERATION_COMPLETE_UMAC:
+			break;
+
+		case IWL_SCAN_COMPLETE_UMAC:
+			if (sc->sc_flags & IWL_FLAG_SCANNING) {
+				sc->sc_flags &= ~IWL_FLAG_SCANNING;
+				wakeup(&sc->sc_flags);
+				ieee80211_runtask(ic, &sc->sc_es_task);
+			}
+			break;
+
+		case IWL_REPLY_ERROR: {
+			struct iwl_error_resp *resp = (void *)pkt->data;
+
+			device_printf(sc->sc_dev,
+			    "firmware error 0x%x, cmd 0x%x\n",
+			    le32toh(resp->error_type), resp->cmd_id);
+			break;
+		}
+
+		case IWL_TIME_EVENT_NOTIFICATION: {
+			struct iwl_time_event_notif *notif = (void *)pkt->data;
+
+			if (iwl_rx_packet_payload_len(pkt) < sizeof(*notif) ||
+			    sc->sc_time_event_uid != le32toh(notif->unique_id))
+				break;
+			if (le32toh(notif->action) &
+			    IWL_TE_V2_NOTIF_HOST_EVENT_END)
+				sc->sc_flags &= ~IWL_FLAG_TE_ACTIVE;
+			break;
+		}
+
+		case IWL_DEBUG_LOG_MSG:
+			break;
+
+		default:
+			/* Command responses are handled above. */
+			if (qid & 0x80)
+				IWL_DPRINTF(sc, IWL_DEBUG_NOTIF,
+				    "unhandled notification 0x%x\n", code);
+			break;
+		}
+
+		/*
+		 * uCode sets bit 0x80 when it originates the notification,
+		 * i.e. when the notification is not a direct response to a
+		 * command sent by the driver.
+		 */
+		if (!(qid & 0x80))
+			iwl_cmd_done(sc, qid, idx, code);
+
+		offset = nextoff;
+	}
+}
+
+static device_method_t iwl_pci_methods[] = {
+	/* Device interface */
+	DEVMETHOD(device_probe,		iwl_probe),
+	DEVMETHOD(device_attach,	iwl_attach),
+	DEVMETHOD(device_detach,	iwl_detach),
+	DEVMETHOD(device_suspend,	iwl_suspend),
+	DEVMETHOD(device_resume,	iwl_resume),
+
+	DEVMETHOD_END
+};
+
+static driver_t iwl_pci_driver = {
+	"iwlng",
+	iwl_pci_methods,
+	sizeof (struct iwl_softc)
+};
+
+DRIVER_MODULE(iwlng, pci, iwl_pci_driver, NULL, NULL);
+MODULE_PNP_INFO("U16:device;T:vendor=0x8086", pci, iwlng, iwl_devices,
+    nitems(iwl_devices));
+MODULE_DEPEND(iwlng, firmware, 1, 1, 1);
+MODULE_DEPEND(iwlng, pci, 1, 1, 1);
+MODULE_DEPEND(iwlng, wlan, 1, 1, 1);
+MODULE_VERSION(iwlng, 1);

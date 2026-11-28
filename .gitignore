@@ -1,0 +1,8 @@
+obj-kcheck/
+*.o
+*.ko
+*.ko.debug
+*.kld
+export_syms
+machine
+x86
