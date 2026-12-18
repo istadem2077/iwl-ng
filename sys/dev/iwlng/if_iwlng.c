@@ -679,12 +679,15 @@ iwl_preinit(void *arg)
 	ic->ic_opmode = IEEE80211_M_STA;	/* default to BSS mode */
 	IEEE80211_ADDR_COPY(ic->ic_macaddr, sc->sc_nvm.hw_addr);
 
-	/* Set device capabilities. */
+	/*
+	 * Set device capabilities.  IEEE80211_C_PMGT is not advertised:
+	 * the power table ignores IEEE80211_F_PMGTON, so 802.11 power
+	 * save would be accepted by net80211 but never enabled.
+	 */
 	ic->ic_caps =
 	    IEEE80211_C_STA |
 	    IEEE80211_C_WPA |		/* WPA/RSN */
 	    IEEE80211_C_WME |
-	    IEEE80211_C_PMGT |
 	    IEEE80211_C_SHSLOT |	/* short slot time supported */
 	    IEEE80211_C_SHPREAMBLE;	/* short preamble supported */
 	ic->ic_flags_ext |= IEEE80211_FEXT_SCAN_OFFLOAD;

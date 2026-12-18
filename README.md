@@ -36,8 +36,8 @@ MAC with gen2 TX queues) and are **not** supported.
   net80211), hardware A-MSDU de-aggregation
 * WEP/WPA/WPA2 through net80211 software crypto
 * Firmware paging, PHY calibration DB, NVM/OTP parsing (MAC address,
-  channel list, LAR regulatory), smart FIFO, BT coexistence, thermal (CT-kill)
-  reporting
+  channel list, LAR regulatory), smart FIFO, thermal (CT-kill) reporting
+* BT coexistence: fixed Wi-Fi-priority mode
 * Automatic recovery from firmware crashes (error log dump + restart)
 * rfkill switch handling, suspend/resume via net80211
 
@@ -46,7 +46,8 @@ MAC with gen2 TX queues) and are **not** supported.
 * A-MPDU transmit (TX aggregation)
 * Hardware crypto offload
 * 802.11ac (VHT) — the 9560 can do it; this driver is HT-only for now
-* 802.11 power save (the device itself may still idle in low-power states)
+* 802.11 power save: `ifconfig wlan0 powersave` is not supported (the device
+  itself may still idle in low-power states)
 * Background scanning while associated, monitor/hostap/IBSS modes
 * MSI-X (MSI or legacy INTx is used)
 
