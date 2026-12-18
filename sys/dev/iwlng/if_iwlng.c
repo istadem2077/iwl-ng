@@ -1124,7 +1124,7 @@ iwl_stop(struct iwl_softc *sc)
 	sc->sc_flags &= ~IWL_FLAG_HW_INITED;
 	sc->sc_flags |= IWL_FLAG_STOPPED;
 	sc->sc_generation++;
-	sc->sc_tx_timer = 0;
+	memset(sc->sc_tx_timer, 0, sizeof(sc->sc_tx_timer));
 
 	iwl_xmit_queue_drain(sc);
 	iwl_stop_device(sc);
@@ -1381,14 +1381,19 @@ static void
 iwl_watchdog(void *arg)
 {
 	struct iwl_softc *sc = arg;
+	int qid;
 
 	IWL_LOCK_ASSERT(sc);
 
 	if ((sc->sc_flags & IWL_FLAG_HW_INITED) == 0)
 		return;
 
-	if (sc->sc_tx_timer > 0) {
-		if (--sc->sc_tx_timer == 0) {
+	/*
+	 * Each TX queue has its own timer, so a wedged queue is noticed
+	 * while the other queues keep completing frames.
+	 */
+	for (qid = 0; qid < nitems(sc->sc_tx_timer); qid++) {
+		if (sc->sc_tx_timer[qid] > 0 && --sc->sc_tx_timer[qid] == 0) {
 			device_printf(sc->sc_dev, "device timeout\n");
 			iwl_nic_error(sc);
 			counter_u64_add(sc->sc_ic.ic_oerrors, 1);
@@ -2478,6 +2483,8 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	data->m = m;
 	data->ni = ni;
 	data->totlen = totlen;
+	/* Counted as failed unless its TX response says otherwise. */
+	data->status = 1;
 	data->txrate = use_lq ? rate : 0;
 
 	/* Fill TX descriptor. */
@@ -2517,6 +2524,8 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	if (++ring->queued > IWL_TX_RING_HIMARK)
 		sc->qfullmsk |= 1 << ring->qid;
 
+	sc->sc_tx_timer[ring->qid] = 15;
+
 	return (0);
 }
 
@@ -2536,7 +2545,6 @@ iwl_start(struct iwl_softc *sc)
 			ieee80211_free_node(ni);
 			continue;
 		}
-		sc->sc_tx_timer = 15;
 	}
 }
 
@@ -2582,8 +2590,6 @@ iwl_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 		return (ENOBUFS);
 	}
 	error = iwl_tx(sc, m, ni);
-	if (error == 0)
-		sc->sc_tx_timer = 15;
 	IWL_UNLOCK(sc);
 	return (error);
 }
@@ -2598,23 +2604,37 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 	struct iwl_tx_data *txd;
 	struct ieee80211_node *ni;
 	struct iwl_node *in;
-	struct mbuf *m;
+	uint32_t ssn;
 	int idx, qid, qmsk, status, ok;
 
 	qid = pkt->hdr.qid & ~0x80;
 	idx = pkt->hdr.idx;
 	if (qid < IWL_DQA_MIN_MGMT_QUEUE || qid >= nitems(sc->txq))
 		return;
+	/*
+	 * A non-aggregation queue reports exactly one frame.  The response
+	 * ends with one status per frame and the scheduler SSN.  As in
+	 * iwm(4), the length includes the 4-byte command header, which
+	 * covers the status already counted in sizeof(*tx_resp).
+	 */
 	if (iwl_rx_packet_payload_len(pkt) < sizeof(*tx_resp) ||
-	    tx_resp->frame_count != 1)
+	    tx_resp->frame_count == 0 ||
+	    (qid < IWL_FIRST_AGG_TX_QUEUE && tx_resp->frame_count > 1))
 		return;
+	if (iwl_rx_packet_len(pkt) < sizeof(*tx_resp) +
+	    tx_resp->frame_count * sizeof(struct iwl_agg_tx_status) +
+	    sizeof(ssn))
+		return;
+
+	sc->sc_tx_timer[qid] = 0;
 
 	ring = &sc->txq[qid];
 	txd = &ring->data[idx];
 	if (txd->m == NULL)
 		return;
 
-	sc->sc_tx_timer = 0;
+	memcpy(&ssn, &tx_resp->status + tx_resp->frame_count, sizeof(ssn));
+	ssn = le32toh(ssn) & 0xfff;
 
 	status = le16toh(tx_resp->status.status) & IWL_TX_STATUS_MSK;
 	ok = (status == IWL_TX_STATUS_SUCCESS ||
@@ -2622,7 +2642,6 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 
 	ni = txd->ni;
 	in = IWL_NODE(ni);
-	m = txd->m;
 
 	/* Update rate control statistics for frames sent via LQ table. */
 	if (txd->txrate != 0 && ni != NULL &&
@@ -2649,18 +2668,16 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 			iwl_setrates(sc, in, 1);
 	}
 
-	bus_dmamap_sync(ring->data_dmat, txd->map, BUS_DMASYNC_POSTWRITE);
-	bus_dmamap_unload(ring->data_dmat, txd->map);
-	txd->m = NULL;
-	txd->ni = NULL;
+	txd->status = !ok;
 
-	ieee80211_tx_complete(ni, m, !ok);
+	/*
+	 * Even on a non-aggregation queue, free only the frames before
+	 * the firmware's scheduler SSN.  This also reclaims frames whose
+	 * own response was lost.
+	 */
+	iwl_txq_advance(sc, ring, IWL_AGG_SSN_TO_TXQ_IDX(ssn));
 
 	qmsk = 1 << qid;
-	if (ring->queued > 0)
-		ring->queued--;
-	if (ring->queued == 0)
-		wakeup(ring);
 	if (ring->queued < IWL_TX_RING_LOMARK && (sc->qfullmsk & qmsk) != 0) {
 		sc->qfullmsk &= ~qmsk;
 		if (sc->qfullmsk == 0)

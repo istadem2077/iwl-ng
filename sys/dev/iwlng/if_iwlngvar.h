@@ -109,6 +109,8 @@
 #define	IWL_TX_RING_COUNT	256
 #define	IWL_TX_RING_LOMARK	192
 #define	IWL_TX_RING_HIMARK	224
+/* TX ring slot for a scheduler SSN reported in a TX response. */
+#define	IWL_AGG_SSN_TO_TXQ_IDX(x)	((x) & (IWL_TX_RING_COUNT - 1))
 #define	IWL_RX_MQ_RING_COUNT	512
 /*
  * Most frames queued for net80211 in one interrupt pass: a full RX
@@ -252,6 +254,7 @@ struct iwl_tx_data {
 	struct mbuf		*m;
 	struct ieee80211_node	*ni;
 	int			totlen;
+	int			status;	/* ieee80211_tx_complete() status */
 	uint8_t			txrate;	/* dot11 rate (legacy|HT MCS) */
 };
 
@@ -463,7 +466,7 @@ struct iwl_softc {
 	uint32_t		sc_time_event_uid;
 	int			sc_rx_ba_sessions;
 	int			sc_noise;
-	int			sc_tx_timer;
+	int			sc_tx_timer[IWL_NTXQ];
 	int			sc_sf_state;
 
 	/* A vap came up under rfkill; start it on release. */
@@ -645,6 +648,7 @@ int	iwl_send_cmd_pdu_status(struct iwl_softc *, uint32_t, uint16_t,
 	    const void *, uint32_t *);
 void	iwl_free_resp(struct iwl_softc *, struct iwl_host_cmd *);
 void	iwl_update_sched(struct iwl_softc *, int, int, uint8_t, uint16_t);
+void	iwl_txq_advance(struct iwl_softc *, struct iwl_tx_ring *, int);
 void	iwl_intr(void *);
 void	iwl_nic_error(struct iwl_softc *);
 

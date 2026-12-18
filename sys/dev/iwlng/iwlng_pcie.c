@@ -2022,6 +2022,71 @@ iwl_update_sched(struct iwl_softc *sc, int qid, int idx, uint8_t sta_id,
 }
 
 /*
+ * Invalidate the scheduler byte count table entry for TFD idx of queue
+ * qid once its frame is done, so a stale length is never used again.
+ */
+static void
+iwl_reset_sched(struct iwl_softc *sc, int qid, int idx, uint8_t sta_id)
+{
+	struct iwl_agn_scd_bc_tbl *scd_bc_tbl;
+	uint16_t val;
+
+	scd_bc_tbl = sc->sched_dma.vaddr;
+
+	val = htole16(sta_id << 12 | 1);
+
+	scd_bc_tbl[qid].tfd_offset[idx] = val;
+	if (idx < IWL_TFD_QUEUE_SIZE_BC_DUP)
+		scd_bc_tbl[qid].tfd_offset[IWL_TFD_QUEUE_SIZE_MAX + idx] = val;
+
+	bus_dmamap_sync(sc->sched_dma.tag, sc->sched_dma.map,
+	    BUS_DMASYNC_PREWRITE);
+}
+
+/*
+ * Free every TX slot from ring->tail up to, but not including, idx and
+ * hand its frame back to net80211.  idx comes from the scheduler SSN in
+ * a TX response: every frame before it is done, even one whose own
+ * response was lost.  This is the only place that advances ring->tail.
+ */
+void
+iwl_txq_advance(struct iwl_softc *sc, struct iwl_tx_ring *ring, int idx)
+{
+	struct iwl_tx_data *txd;
+
+	IWL_LOCK_ASSERT(sc);
+
+	/* The device must not reclaim past the last slot we queued. */
+	if (((idx - ring->tail) & (IWL_TX_RING_COUNT - 1)) >
+	    ((ring->cur - ring->tail) & (IWL_TX_RING_COUNT - 1))) {
+		IWL_DPRINTF(sc, IWL_DEBUG_XMIT,
+		    "qid %d: SSN index %d outside [%d, %d]\n",
+		    ring->qid, idx, ring->tail, ring->cur);
+		return;
+	}
+
+	while (ring->tail != idx) {
+		txd = &ring->data[ring->tail];
+		if (txd->m != NULL) {
+			iwl_reset_sched(sc, ring->qid, ring->tail,
+			    IWL_STATION_ID);
+			bus_dmamap_sync(ring->data_dmat, txd->map,
+			    BUS_DMASYNC_POSTWRITE);
+			bus_dmamap_unload(ring->data_dmat, txd->map);
+			ieee80211_tx_complete(txd->ni, txd->m, txd->status);
+			txd->m = NULL;
+			txd->ni = NULL;
+			if (ring->queued > 0)
+				ring->queued--;
+		}
+		ring->tail = (ring->tail + 1) % IWL_TX_RING_COUNT;
+	}
+
+	if (ring->queued == 0)
+		wakeup(ring);
+}
+
+/*
  * Error log dumps.
  */
 
