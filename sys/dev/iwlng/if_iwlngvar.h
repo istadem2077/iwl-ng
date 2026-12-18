@@ -316,6 +316,13 @@ struct iwl_node {
 	struct ieee80211_node_txrate in_lq_rate;
 	int			in_lq_rate_mismatch;
 	uint8_t			in_rx_baid[IWL_MAX_TID_COUNT];
+	/*
+	 * TIDs whose aggregation queue (IWL_FIRST_AGG_TX_QUEUE + tid) is
+	 * set up in the firmware, and the SSN it was enabled with.  Only
+	 * then does iwl_tx() put the TID's A-MPDU frames on that queue.
+	 */
+	uint16_t		in_agg_qready;
+	uint16_t		in_agg_ssn[IWL_MAX_TID_COUNT];
 };
 #define	IWL_NODE(_ni)		((struct iwl_node *)(_ni))
 
@@ -510,6 +517,8 @@ struct iwl_softc {
 	struct task		sc_setrates_task;
 	uint16_t		sc_ba_start_tidmask;
 	uint16_t		sc_ba_stop_tidmask;
+	/* TX BA sessions iwl_ba_task stops in net80211 (iwl_tx()). */
+	uint16_t		sc_ba_tx_abort_tidmask;
 	uint16_t		sc_ba_ssn[IWL_MAX_TID_COUNT];
 	uint16_t		sc_ba_winsize[IWL_MAX_TID_COUNT];
 	struct taskqueue	*sc_tq;
