@@ -1485,7 +1485,15 @@ iwl_umac_scan_fill_channels(struct iwl_softc *sc,
 		chan->channel_num = c->ic_ieee;
 		chan->iter_count = 1;
 		chan->iter_interval = htole16(0);
-		chan->flags = htole32(IWL_SCAN_CHANNEL_UMAC_NSSIDS(n_ssids));
+		/*
+		 * Select no SSIDs on channels where net80211 forbids
+		 * transmitting, so that they are only listened on.
+		 */
+		if (IEEE80211_IS_CHAN_PASSIVE(c))
+			chan->flags = htole32(0);
+		else
+			chan->flags =
+			    htole32(IWL_SCAN_CHANNEL_UMAC_NSSIDS(n_ssids));
 		chan++;
 		nchan++;
 	}
@@ -1524,7 +1532,14 @@ iwl_fill_probe_req(struct iwl_softc *sc, struct iwl_scan_probe_req *preq)
 
 	frm = (uint8_t *)(wh + 1);
 
-	/* Firmware inserts the SSID IE(s). */
+	/*
+	 * Wildcard (zero-length) SSID IE.  The firmware replaces it with
+	 * the direct_scan SSID selected by the channel's SSID bitmap.
+	 */
+	*frm++ = IEEE80211_ELEMID_SSID;
+	*frm++ = 0;
+
+	/* Tell firmware where the MAC header and SSID IE are. */
 	preq->mac_header.offset = 0;
 	preq->mac_header.len = htole16(frm - (uint8_t *)wh);
 	remain -= frm - (uint8_t *)wh;
@@ -1610,8 +1625,22 @@ iwl_fill_probe_req_v1(struct iwl_softc *sc, struct iwl_scan_probe_req_v1 *preq1)
 #define	IWL_SCAN_ADWELL_DEFAULT_LB_N_APS 2
 #define	IWL_SCAN_ADWELL_DEFAULT_N_APS_SOCIAL 10
 
+/*
+ * Off-channel limits (TU) while associated: return to the BSS channel
+ * after at most IWL_SCAN_ASSOC_MAX_OUT_TIME and stay there for
+ * IWL_SCAN_ASSOC_SUSPEND_TIME, as OpenBSD's background scan and
+ * iwlwifi's "mild" scan timing do.
+ */
+#define	IWL_SCAN_ASSOC_MAX_OUT_TIME	120
+#define	IWL_SCAN_ASSOC_SUSPEND_TIME	120
+
+/*
+ * Start a one-shot UMAC scan of net80211's channel list.  'assoc' is
+ * set when the vap is associated, which bounds the time spent away
+ * from the BSS channel.
+ */
 int
-iwl_umac_scan(struct iwl_softc *sc)
+iwl_umac_scan(struct iwl_softc *sc, int assoc)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_scan_state *ss = ic->ic_scan;
@@ -1627,9 +1656,9 @@ iwl_umac_scan(struct iwl_softc *sc)
 	struct iwl_scan_req_umac_tail_v1 *tailv1;
 	struct iwl_scan_umac_chan_param *chanparam;
 	struct iwl_ssid_ie *direct_scan;
-	uint32_t general_flags;
+	uint32_t general_flags, max_out, suspend;
 	size_t req_len;
-	int error, nssid, i;
+	int error, nssid, nprobe, wildcard, i;
 
 	req_len = iwl_umac_scan_size(sc);
 	if ((req_len < IWL_SCAN_REQ_UMAC_SIZE_V1 +
@@ -1644,6 +1673,16 @@ iwl_umac_scan(struct iwl_softc *sc)
 	hcmd.data[0] = (void *)req;
 
 	nssid = MIN(ss->ss_nssid, IWL_PROBE_OPTION_MAX);
+	/*
+	 * An active scan without directed SSIDs probes for the wildcard
+	 * SSID, which net80211's software scan does as well.  As in
+	 * iwlwifi, it is a zero-length entry in direct_scan[0].
+	 */
+	wildcard = nssid == 0 && (ss->ss_flags & IEEE80211_SCAN_ACTIVE) != 0;
+	nprobe = wildcard ? 1 : nssid;
+
+	max_out = htole32(assoc ? IWL_SCAN_ASSOC_MAX_OUT_TIME : 0);
+	suspend = htole32(assoc ? IWL_SCAN_ASSOC_SUSPEND_TIME : 0);
 
 	if (iwl_fw_has_api(sc, IWL_UCODE_TLV_API_ADAPTIVE_DWELL_V2)) {
 		req->v8.adwell_default_n_aps_social =
@@ -1654,8 +1693,8 @@ iwl_umac_scan(struct iwl_softc *sc)
 		    IWL_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN :
 		    IWL_SCAN_ADWELL_MAX_BUDGET_FULL_SCAN);
 		req->v8.scan_priority = htole32(IWL_SCAN_PRIORITY_HIGH);
-		req->v8.max_out_time[IWL_SCAN_LB_LMAC_IDX] = 0;
-		req->v8.suspend_time[IWL_SCAN_LB_LMAC_IDX] = 0;
+		req->v8.max_out_time[IWL_SCAN_LB_LMAC_IDX] = max_out;
+		req->v8.suspend_time[IWL_SCAN_LB_LMAC_IDX] = suspend;
 		req->v8.active_dwell[IWL_SCAN_LB_LMAC_IDX] = 10;
 		req->v8.passive_dwell[IWL_SCAN_LB_LMAC_IDX] = 110;
 		req->v8.general_flags2 =
@@ -1669,8 +1708,8 @@ iwl_umac_scan(struct iwl_softc *sc)
 		    IWL_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN :
 		    IWL_SCAN_ADWELL_MAX_BUDGET_FULL_SCAN);
 		req->v7.scan_priority = htole32(IWL_SCAN_PRIORITY_HIGH);
-		req->v7.max_out_time[IWL_SCAN_LB_LMAC_IDX] = 0;
-		req->v7.suspend_time[IWL_SCAN_LB_LMAC_IDX] = 0;
+		req->v7.max_out_time[IWL_SCAN_LB_LMAC_IDX] = max_out;
+		req->v7.suspend_time[IWL_SCAN_LB_LMAC_IDX] = suspend;
 		req->v7.active_dwell = 10;
 		req->v7.passive_dwell = 110;
 		req->v7.fragmented_dwell = 44;
@@ -1679,6 +1718,8 @@ iwl_umac_scan(struct iwl_softc *sc)
 		req->v1.passive_dwell = 110;
 		req->v1.fragmented_dwell = 44;
 		req->v1.extended_dwell = 90;
+		req->v1.max_out_time = max_out;
+		req->v1.suspend_time = suspend;
 		req->v1.scan_priority = htole32(IWL_SCAN_PRIORITY_HIGH);
 	}
 
@@ -1687,7 +1728,7 @@ iwl_umac_scan(struct iwl_softc *sc)
 	cmd_data = iwl_get_scan_req_umac_data(sc, req);
 	chanparam = iwl_get_scan_req_umac_chan_param(sc, req);
 	chanparam->count = iwl_umac_scan_fill_channels(sc,
-	    (struct iwl_scan_channel_cfg_umac *)cmd_data, nssid);
+	    (struct iwl_scan_channel_cfg_umac *)cmd_data, nprobe);
 	chanparam->flags = 0;
 
 	tail_data = (uint8_t *)cmd_data +
@@ -1710,9 +1751,13 @@ iwl_umac_scan(struct iwl_softc *sc)
 		memcpy(direct_scan[i].ssid, ss->ss_ssid[i].ssid,
 		    direct_scan[i].len);
 	}
+	if (wildcard) {
+		direct_scan[0].id = IEEE80211_ELEMID_SSID;
+		direct_scan[0].len = 0;
+	}
 	if (nssid != 0)
 		general_flags |= IWL_UMAC_SCAN_GEN_FLAGS_PRE_CONNECT;
-	else
+	else if (!wildcard)
 		general_flags |= IWL_UMAC_SCAN_GEN_FLAGS_PASSIVE;
 
 	if (iwl_fw_has_capa(sc, IWL_UCODE_TLV_CAPA_DS_PARAM_SET_IE_SUPPORT) &&

@@ -2036,7 +2036,9 @@ iwl_scan_start(struct ieee80211com *ic)
 		IWL_UNLOCK(sc);
 		return;
 	}
-	error = iwl_umac_scan(sc);
+	/* While associated, the scan must keep coming back to the BSS. */
+	error = iwl_umac_scan(sc,
+	    vap != NULL && vap->iv_state == IEEE80211_S_RUN);
 	if (error != 0) {
 		device_printf(sc->sc_dev, "could not initiate scan "
 		    "(error %d)\n", error);

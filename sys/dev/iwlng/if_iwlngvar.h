@@ -697,7 +697,7 @@ int	iwl_config_ltr(struct iwl_softc *);
 int	iwl_update_quotas(struct iwl_softc *, struct iwl_node *, int);
 int	iwl_allow_mcast(struct iwl_softc *, struct iwl_node *);
 int	iwl_config_umac_scan(struct iwl_softc *);
-int	iwl_umac_scan(struct iwl_softc *);
+int	iwl_umac_scan(struct iwl_softc *, int);
 int	iwl_umac_scan_abort(struct iwl_softc *);
 void	iwl_setrates(struct iwl_softc *, struct iwl_node *, int);
 uint32_t iwl_valid_siso_ant_rate_mask(struct iwl_softc *);
