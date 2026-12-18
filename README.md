@@ -126,6 +126,11 @@ SYSDIR=$PWD/freebsd-src/sys tools/kcheck.sh
 | `sys/modules/iwlng/Makefile` | Kernel module build |
 | `share/man/man4/iwlng.4` | Manual page |
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test and submit a
+change, and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the code rules.
+
 ## Credits and licensing
 
 The driver is BSD-3-Clause (see `LICENSE`). The firmware interface and
