@@ -198,6 +198,14 @@ CTASSERT(sizeof(struct iwl_rx_mpdu_desc) == 48);
 CTASSERT(sizeof(struct iwl_add_sta_cmd) == 48);
 CTASSERT(sizeof(struct iwl_alive_ntf_v3) == 68);
 CTASSERT(sizeof(struct iwl_alive_ntf_v4) == 116);
+/* OpenBSD iwm_agg_tx_status and iwm_ba_notif (Linux iwl_mvm_ba_notif). */
+CTASSERT(sizeof(struct iwl_agg_tx_status) == 4);
+CTASSERT(sizeof(struct iwl_ba_notif) == 28);
+/*
+ * Every TX ring has a scheduler byte count table, and 1 << qid must
+ * fit in the int queue masks (qfullmsk, qenablemsk).
+ */
+CTASSERT(IWL_NTXQ <= IWL_MAX_QUEUES);
 CTASSERT(IWL_SCAN_REQ_UMAC_SIZE_V8 == 52);
 
 static const struct iwl_dev {
@@ -425,6 +433,10 @@ iwl_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "restarts",
 	    CTLFLAG_RD, &sc->sc_restarts, 0,
 	    "number of restarts after a firmware or hardware error");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "frame_release", CTLFLAG_RD, &sc->sc_frame_release, 0,
+	    "number of ignored RX reorder (frame release) notifications");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "ctkill_backoff", CTLFLAG_RW, &sc->sc_ctkill_duration, 0,
@@ -2708,6 +2720,83 @@ iwl_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 	return (error);
 }
 
+/*
+ * Let rate control pick a rate from the statistics it was just given,
+ * and rebuild the firmware's LQ table if that rate is not the one the
+ * table was built for, or if resend is set.
+ */
+static void
+iwl_ratectl_choose(struct iwl_softc *sc, struct ieee80211_node *ni,
+    int resend)
+{
+	struct ieee80211_node_txrate cur;
+
+	IWL_LOCK_ASSERT(sc);
+
+	ieee80211_ratectl_rate(ni, NULL, 0);
+	ieee80211_node_get_txrate(ni, &cur);
+	if (!iwl_txrate_eq(&cur, &IWL_NODE(ni)->in_lq_rate))
+		resend = 1;
+	if (resend && (sc->sc_flags & IWL_FLAG_STA_ACTIVE))
+		taskqueue_enqueue(sc->sc_tq, &sc->sc_setrates_task);
+}
+
+/* Restart output as soon as this ring has room, whatever the others. */
+static void
+iwl_txq_wake(struct iwl_softc *sc, struct iwl_tx_ring *ring)
+{
+	int qmsk;
+
+	IWL_LOCK_ASSERT(sc);
+
+	qmsk = 1 << ring->qid;
+	if (ring->queued < IWL_TX_RING_LOMARK && (sc->qfullmsk & qmsk) != 0) {
+		sc->qfullmsk &= ~qmsk;
+		iwl_start(sc);
+	}
+}
+
+/*
+ * TX response for an A-MPDU on an aggregation queue, with one status
+ * per subframe.  Whether the subframes were acked comes later in
+ * IWL_BA_NOTIF, which also feeds rate control and reclaims them
+ * (iwl_rx_ba_notif()), so this only checks and logs the statuses.  The
+ * firmware retries a subframe that was not acked as a single frame;
+ * that response has frame_count 1 and iwl_rx_tx_cmd() handles it like
+ * one from a non-aggregation queue.  Port of OpenBSD
+ * iwm_ampdu_tx_done() and Linux iwl_mvm_rx_tx_cmd_agg().
+ */
+static void
+iwl_ampdu_tx_done(struct iwl_softc *sc, struct iwl_tx_ring *ring,
+    const struct iwl_tx_resp *tx_resp)
+{
+	const struct iwl_agg_tx_status *agg_status;
+	uint16_t fstatus;
+	int i, idx, nsent;
+
+	/* iwl_rx_tx_cmd() checked that frame_count statuses are present. */
+	agg_status = &tx_resp->status;
+	nsent = 0;
+	for (i = 0; i < tx_resp->frame_count; i++) {
+		fstatus = le16toh(agg_status[i].status);
+		idx = IWL_AGG_SSN_TO_TXQ_IDX(agg_status[i].idx);
+		/* Protect against a firmware bug where the queue is off. */
+		if (agg_status[i].qid != ring->qid ||
+		    ring->data[idx].m == NULL)
+			continue;
+		if ((fstatus & IWL_AGG_TX_STATE_STATUS_MSK) ==
+		    IWL_AGG_TX_STATE_TRANSMITTED)
+			nsent++;
+		IWL_DPRINTF(sc, IWL_DEBUG_XMIT,
+		    "qid %d idx %d: agg status 0x%03x try %d\n", ring->qid,
+		    idx, fstatus & IWL_AGG_TX_STATE_STATUS_MSK,
+		    (fstatus & IWL_AGG_TX_STATE_TRY_CNT_MSK) >>
+		    IWL_AGG_TX_STATE_TRY_CNT_POS);
+	}
+	IWL_DPRINTF(sc, IWL_DEBUG_XMIT, "qid %d: A-MPDU of %d, %d sent\n",
+	    ring->qid, tx_resp->frame_count, nsent);
+}
+
 /* TX status notification. */
 static void
 iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
@@ -2720,10 +2809,11 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 	struct ieee80211_node *ni;
 	struct iwl_node *in;
 	uint32_t ssn;
-	int idx, qid, qmsk, status, ok, decoded, resend;
+	int idx, qid, status, ok, decoded, resend;
 
 	qid = pkt->hdr.qid & ~0x80;
 	idx = pkt->hdr.idx;
+	/* The last TX ring is IWL_LAST_AGG_TX_QUEUE. */
 	if (qid < IWL_DQA_MIN_MGMT_QUEUE || qid >= nitems(sc->txq))
 		return;
 	/*
@@ -2747,6 +2837,12 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 	txd = &ring->data[idx];
 	if (txd->m == NULL)
 		return;
+
+	/* Only an aggregation queue can get here with several frames. */
+	if (tx_resp->frame_count > 1) {
+		iwl_ampdu_tx_done(sc, ring, tx_resp);
+		return;
+	}
 
 	memcpy(&ssn, &tx_resp->status + tx_resp->frame_count, sizeof(ssn));
 	ssn = le32toh(ssn) & 0xfff;
@@ -2806,12 +2902,7 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 				in->in_lq_rate_mismatch = 0;
 		}
 
-		ieee80211_ratectl_rate(ni, NULL, 0);
-		ieee80211_node_get_txrate(ni, &cur);
-		if (!iwl_txrate_eq(&cur, &in->in_lq_rate))
-			resend = 1;
-		if (resend && (sc->sc_flags & IWL_FLAG_STA_ACTIVE))
-			taskqueue_enqueue(sc->sc_tq, &sc->sc_setrates_task);
+		iwl_ratectl_choose(sc, ni, resend);
 	}
 
 	txd->status = !ok;
@@ -2822,13 +2913,83 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 	 * own response was lost.
 	 */
 	iwl_txq_advance(sc, ring, IWL_AGG_SSN_TO_TXQ_IDX(ssn));
+	iwl_txq_wake(sc, ring);
+}
 
-	/* Restart output as soon as this ring has room, whatever the others. */
-	qmsk = 1 << qid;
-	if (ring->queued < IWL_TX_RING_LOMARK && (sc->qfullmsk & qmsk) != 0) {
-		sc->qfullmsk &= ~qmsk;
-		iwl_start(sc);
+/*
+ * Block ack for an aggregation queue.  The firmware's window now
+ * starts at scd_ssn and it will not send any frame before it again.
+ * Those frames were acked: the firmware retries a subframe that was not
+ * acked as a single frame, and that frame's own TX response reclaims
+ * it with its status.  Port of OpenBSD iwm_rx_compressed_ba() and of
+ * the non-new-TX-API branch of Linux iwl_mvm_rx_ba_notif().
+ */
+static void
+iwl_rx_ba_notif(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
+{
+	struct iwl_ba_notif *ban = (void *)pkt->data;
+	struct ieee80211_ratectl_tx_stats txs;
+	struct iwl_tx_ring *ring;
+	struct iwl_tx_data *txd;
+	struct ieee80211_node *ni;
+	int i, idx, qid;
+
+	IWL_LOCK_ASSERT(sc);
+
+	if (iwl_rx_packet_payload_len(pkt) < sizeof(*ban))
+		return;
+	if (ban->sta_id != IWL_STATION_ID || ban->tid >= IWL_MAX_TID_COUNT)
+		return;
+	/* Protect against a firmware bug where the queue and TID are off. */
+	qid = le16toh(ban->scd_flow);
+	if (qid != IWL_FIRST_AGG_TX_QUEUE + ban->tid)
+		return;
+
+	sc->sc_tx_timer[qid] = 0;
+	ring = &sc->txq[qid];
+
+	/*
+	 * Use scd_ssn, not the bitmap.  The first bit of the bitmap is
+	 * seq_ctl, and it is unclear how the firmware moves that window
+	 * between notifications (OpenBSD if_iwm.c).
+	 */
+	idx = IWL_AGG_SSN_TO_TXQ_IDX(le16toh(ban->scd_ssn));
+	/* As in iwl_txq_advance(), never go past the last queued frame. */
+	if (((idx - ring->tail) & (IWL_TX_RING_COUNT - 1)) >
+	    ((ring->cur - ring->tail) & (IWL_TX_RING_COUNT - 1))) {
+		IWL_DPRINTF(sc, IWL_DEBUG_XMIT,
+		    "qid %d: BA SSN index %d outside [%d, %d]\n",
+		    qid, idx, ring->tail, ring->cur);
+		return;
 	}
+
+	/*
+	 * Feed rate control with the A-MPDU, if it picked the rate.  The
+	 * oldest frame on the ring holds a node reference until it is
+	 * reclaimed below.  AMRR only weighs retries against frames sent,
+	 * so report the subframes that were not acked as retries.
+	 */
+	txd = &ring->data[ring->tail];
+	ni = txd->ni;
+	if (txd->m != NULL && ni != NULL &&
+	    txd->txrate.type != IEEE80211_NODE_TXRATE_UNDEFINED &&
+	    IEEE80211_ADDR_EQ(ni->ni_macaddr, ban->sta_addr)) {
+		memset(&txs, 0, sizeof(txs));
+		txs.flags = IEEE80211_RATECTL_TX_STATS_NODE |
+		    IEEE80211_RATECTL_TX_STATS_RETRIES;
+		txs.ni = ni;
+		txs.nframes = ban->txed;
+		txs.nsuccess = MIN(ban->txed_2_done, ban->txed);
+		txs.nretries = ban->txed - txs.nsuccess;
+		ieee80211_ratectl_tx_update(ni->ni_vap, &txs);
+		iwl_ratectl_choose(sc, ni, 0);
+	}
+
+	/* Frames before the SSN were acked. */
+	for (i = ring->tail; i != idx; i = (i + 1) % IWL_TX_RING_COUNT)
+		ring->data[i].status = 0;
+	iwl_txq_advance(sc, ring, idx);
+	iwl_txq_wake(sc, ring);
 }
 
 /*
@@ -3174,9 +3335,17 @@ iwl_rx_pkt(struct iwl_softc *sc, struct iwl_rx_data *data, struct mbufq *ml)
 			break;
 
 		case IWL_BA_NOTIF:
+			iwl_rx_ba_notif(sc, pkt);
+			break;
+
 		case IWL_FRAME_RELEASE:
 		case IWL_BAR_FRAME_RELEASE:
-			/* No TX aggregation; reordering done by net80211. */
+			/*
+			 * Reordering is done by net80211.  Count these so
+			 * it can be seen whether the firmware expects the
+			 * driver to reorder.
+			 */
+			sc->sc_frame_release++;
 			break;
 
 		case IWL_MISSED_BEACONS_NOTIFICATION: {

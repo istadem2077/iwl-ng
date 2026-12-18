@@ -120,7 +120,13 @@
 #define	IWL_RX_DELIVER_MAX	(IWL_RX_MQ_RING_COUNT * 8)
 #define	IWL_RBUF_SIZE		4096
 #define	IWL_MAX_SCATTER		20	/* TBs per TFD */
-#define	IWL_NTXQ		(IWL_DQA_MIN_MGMT_QUEUE + WME_NUM_AC)
+/*
+ * TX rings 0..IWL_LAST_AGG_TX_QUEUE: the command queue, one DQA queue
+ * per access category and one aggregation queue per TID.  Queue masks
+ * (qfullmsk, qenablemsk, tfd_queue_msk) are 1 << qid in an int or
+ * uint32_t; if_iwlng.c checks that IWL_NTXQ fits.
+ */
+#define	IWL_NTXQ		(IWL_LAST_AGG_TX_QUEUE + 1)
 
 /* Interrupt cause table. */
 #define	IWL_ICT_SIZE		4096
@@ -484,6 +490,9 @@ struct iwl_softc {
 	int			sc_restart_count; /* recent restarts in a row */
 	int			sc_restart_last;  /* ticks at last restart */
 	u_int			sc_restarts;	  /* total, for sysctl */
+
+	/* Ignored (BAR_)FRAME_RELEASE notifications, for sysctl. */
+	u_int			sc_frame_release;
 
 	/* Critical temperature back-off (iwl_ctkill_task). */
 	u_int			sc_ctkill_duration; /* seconds */

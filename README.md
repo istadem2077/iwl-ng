@@ -118,6 +118,8 @@ SYSDIR=$PWD/freebsd-src/sys tools/kcheck.sh
   Please include it in bug reports.
 * `sysctl dev.iwlng.0.restarts` shows how often the device was restarted
   after a firmware crash.
+* `sysctl dev.iwlng.0.frame_release` counts the firmware's RX reorder
+  (frame release) notifications, which the driver ignores.
 * `hw.iwlng.disable_11n=1` (loader tunable) falls back to 11a/b/g.
 
 ## Source layout

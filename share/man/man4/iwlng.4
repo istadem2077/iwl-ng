@@ -68,6 +68,13 @@ Bit mask of debug messages to print.
 Number of times the device was restarted after a firmware crash or
 hardware error.
 Read-only.
+.It Va dev.iwlng.%d.frame_release
+Number of receive reorder
+.Pq frame release
+notifications from the firmware.
+The driver ignores them and leaves reordering to
+.Xr net80211 4 .
+Read-only.
 .It Va dev.iwlng.%d.ctkill_backoff
 Number of seconds the radio stays off after the device reports a
 critical temperature
