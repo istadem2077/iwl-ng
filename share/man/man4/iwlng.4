@@ -27,6 +27,12 @@ driver and does not depend on the LinuxKPI compatibility layer.
 .Pp
 The driver supports station mode, 802.11a/b/g/n with 20 and 40 MHz channels
 and up to two spatial streams, firmware scan offload and A-MPDU reception.
+Transmit rates are chosen by
+.Xr net80211 4
+rate control, unless a fixed legacy rate or HT MCS is set with the
+.Cm ucastrate
+parameter of
+.Xr ifconfig 8 .
 Encryption (WEP, WPA, WPA2) is performed in software by
 .Xr net80211 4 .
 Bluetooth coexistence runs in a fixed Wi-Fi-priority mode.

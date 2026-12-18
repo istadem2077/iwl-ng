@@ -255,7 +255,8 @@ struct iwl_tx_data {
 	struct ieee80211_node	*ni;
 	int			totlen;
 	int			status;	/* ieee80211_tx_complete() status */
-	uint8_t			txrate;	/* dot11 rate (legacy|HT MCS) */
+	/* Rate control's rate when queued; UNDEFINED: no feedback. */
+	struct ieee80211_node_txrate txrate;
 	uint8_t			tid;	/* tid_tspec sent in TX_CMD */
 };
 
@@ -305,7 +306,9 @@ struct iwl_node {
 	uint32_t		tfd_queue_msk;
 	uint16_t		tid_disable_ampdu;
 	struct iwl_lq_cmd	in_lq;
-	uint8_t			in_lq_rate;	/* rate the LQ was built for */
+	/* Rate control's rate the LQ was built for. */
+	struct ieee80211_node_txrate in_lq_rate;
+	int			in_lq_rate_mismatch;
 	uint8_t			in_rx_baid[IWL_MAX_TID_COUNT];
 };
 #define	IWL_NODE(_ni)		((struct iwl_node *)(_ni))
@@ -495,6 +498,7 @@ struct iwl_softc {
 	struct task		sc_bmiss_task;
 	struct task		sc_ba_task;
 	struct task		sc_mac_ctxt_task;
+	struct task		sc_setrates_task;
 	uint16_t		sc_ba_start_tidmask;
 	uint16_t		sc_ba_stop_tidmask;
 	uint16_t		sc_ba_ssn[IWL_MAX_TID_COUNT];
@@ -607,6 +611,25 @@ iwl_rx_packet_payload_len(const struct iwl_rx_packet *pkt)
 	return (iwl_rx_packet_len(pkt) - sizeof(pkt->hdr));
 }
 
+/* Whether two TX rates name the same rate, whatever the unused fields. */
+static inline int
+iwl_txrate_eq(const struct ieee80211_node_txrate *a,
+    const struct ieee80211_node_txrate *b)
+{
+	if (a->type != b->type)
+		return (0);
+	switch (a->type) {
+	case IEEE80211_NODE_TXRATE_LEGACY:
+		return (a->dot11rate == b->dot11rate);
+	case IEEE80211_NODE_TXRATE_HT:
+		return (a->mcs == b->mcs);
+	case IEEE80211_NODE_TXRATE_VHT:
+		return (a->mcs == b->mcs && a->nss == b->nss);
+	default:
+		return (1);
+	}
+}
+
 static inline uint8_t
 iwl_get_dma_hi_addr(bus_addr_t addr)
 {
@@ -704,7 +727,9 @@ int	iwl_allow_mcast(struct iwl_softc *, struct iwl_node *);
 int	iwl_config_umac_scan(struct iwl_softc *);
 int	iwl_umac_scan(struct iwl_softc *, int);
 int	iwl_umac_scan_abort(struct iwl_softc *);
-void	iwl_setrates(struct iwl_softc *, struct iwl_node *, int);
+void	iwl_setrates(struct iwl_softc *, struct iwl_node *);
+int	iwl_fixed_mcs(const struct ieee80211_node *);
+int	iwl_rate_n_flags_to_txrate(uint32_t, struct ieee80211_node_txrate *);
 uint32_t iwl_valid_siso_ant_rate_mask(struct iwl_softc *);
 int	iwl_mimo_enabled(struct iwl_softc *);
 

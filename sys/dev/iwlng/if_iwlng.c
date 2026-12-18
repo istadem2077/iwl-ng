@@ -266,6 +266,7 @@ static void	iwl_ctkill_exit_task(void *, int);
 static void	iwl_bmiss_task(void *, int);
 static void	iwl_ba_task(void *, int);
 static void	iwl_mac_ctxt_task(void *, int);
+static void	iwl_setrates_task(void *, int);
 
 /*
  * PCI glue.
@@ -405,6 +406,7 @@ iwl_attach(device_t dev)
 	TASK_INIT(&sc->sc_bmiss_task, 0, iwl_bmiss_task, sc);
 	TASK_INIT(&sc->sc_ba_task, 0, iwl_ba_task, sc);
 	TASK_INIT(&sc->sc_mac_ctxt_task, 0, iwl_mac_ctxt_task, sc);
+	TASK_INIT(&sc->sc_setrates_task, 0, iwl_setrates_task, sc);
 
 	sc->sc_tq = taskqueue_create("iwlng_taskq", M_WAITOK,
 	    taskqueue_thread_enqueue, &sc->sc_tq);
@@ -1527,6 +1529,35 @@ iwl_mac_ctxt_task(void *arg, int npending __unused)
 }
 
 /*
+ * Re-send the link quality table after rate control picked a new rate
+ * or the firmware disagreed with it.  iwl_rx_tx_cmd() runs in interrupt
+ * context and cannot wait for the command.
+ */
+static void
+iwl_setrates_task(void *arg, int npending __unused)
+{
+	struct iwl_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211vap *vap;
+	struct ieee80211_node *ni;
+
+	IWL_LOCK(sc);
+	vap = TAILQ_FIRST(&ic->ic_vaps);
+	if (vap == NULL || vap->iv_bss == NULL ||
+	    vap->iv_state != IEEE80211_S_RUN ||
+	    (sc->sc_flags & IWL_FLAG_DETACHING) ||
+	    (sc->sc_flags & IWL_FLAG_STA_ACTIVE) == 0) {
+		IWL_UNLOCK(sc);
+		return;
+	}
+	/* iwl_setrates() sleeps; keep the node alive meanwhile. */
+	ni = ieee80211_ref_node(vap->iv_bss);
+	iwl_setrates(sc, IWL_NODE(ni));
+	IWL_UNLOCK(sc);
+	ieee80211_free_node(ni);
+}
+
+/*
  * Station state machine.
  */
 
@@ -1714,7 +1745,7 @@ iwl_update_phy_for_node(struct iwl_softc *sc, struct iwl_node *in)
 		return (error);
 	}
 
-	iwl_setrates(sc, in, 0);
+	iwl_setrates(sc, in);
 	return (0);
 }
 
@@ -1793,7 +1824,7 @@ iwl_run(struct ieee80211vap *vap, struct iwl_softc *sc)
 	/* Pick an initial rate and program the link quality table. */
 	ieee80211_ratectl_node_init(ni);
 	ieee80211_ratectl_rate(ni, NULL, 0);
-	iwl_setrates(sc, in, 0);
+	iwl_setrates(sc, in);
 
 	return (0);
 }
@@ -2290,6 +2321,7 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	struct iwl_tx_cmd *tx;
 	struct ieee80211_frame *wh;
 	struct ieee80211_key *k = NULL;
+	struct ieee80211_node_txrate txr;
 	struct mbuf *m1;
 	bus_dma_segment_t *seg, segs[IWL_MAX_SCATTER];
 	uint32_t flags, rate_flags;
@@ -2323,7 +2355,11 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	desc = &ring->desc[ring->cur];
 	data = &ring->data[ring->cur];
 
-	/* Choose a TX rate. */
+	/*
+	 * Choose a TX rate.  txr stays UNDEFINED unless rate control
+	 * picked the rate and gets the TX status back.
+	 */
+	memset(&txr, 0, sizeof(txr));
 	use_lq = 0;
 	if (type != IEEE80211_FC0_TYPE_DATA || (m->m_flags & M_EAPOL) != 0)
 		rate = tp->mgmtrate;
@@ -2333,12 +2369,29 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	    (tp->ucastrate & IEEE80211_RATE_MCS) == 0)
 		rate = tp->ucastrate;
 	else {
-		/* Use the firmware's link quality table (rate control). */
-		rate = ieee80211_node_get_txrate_dot11rate(ni);
+		/*
+		 * Use the firmware's link quality table.  iwl_setrates()
+		 * built it from the fixed MCS or from rate control.
+		 */
 		use_lq = (sc->sc_flags & IWL_FLAG_STA_ACTIVE) &&
 		    vap->iv_state == IEEE80211_S_RUN;
 		if (!use_lq)
 			rate = tp->mgmtrate;
+		else if (iwl_fixed_mcs(ni) >= 0)
+			rate = tp->ucastrate;
+		else {
+			ieee80211_node_get_txrate(ni, &txr);
+			switch (txr.type) {
+			case IEEE80211_NODE_TXRATE_LEGACY:
+			case IEEE80211_NODE_TXRATE_HT:
+				rate = txr.dot11rate;
+				break;
+			default:
+				/* No dot11 rate to show in radiotap. */
+				rate = 0;
+				break;
+			}
+		}
 	}
 
 	/* net80211 leaves sequence numbering to us (SEQNO_OFFLOAD). */
@@ -2526,7 +2579,7 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	data->totlen = totlen;
 	/* Counted as failed unless its TX response says otherwise. */
 	data->status = 1;
-	data->txrate = use_lq ? rate : 0;
+	data->txrate = txr;
 	data->tid = tid;
 
 	/* Fill TX descriptor. */
@@ -2661,12 +2714,13 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 {
 	struct iwl_tx_resp *tx_resp = (void *)pkt->data;
 	struct ieee80211_ratectl_tx_status txs;
+	struct ieee80211_node_txrate txr, cur;
 	struct iwl_tx_ring *ring;
 	struct iwl_tx_data *txd;
 	struct ieee80211_node *ni;
 	struct iwl_node *in;
 	uint32_t ssn;
-	int idx, qid, qmsk, status, ok;
+	int idx, qid, qmsk, status, ok, decoded, resend;
 
 	qid = pkt->hdr.qid & ~0x80;
 	idx = pkt->hdr.idx;
@@ -2704,14 +2758,23 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 	ni = txd->ni;
 	in = IWL_NODE(ni);
 
-	/* Update rate control statistics for frames sent via LQ table. */
-	if (txd->txrate != 0 && ni != NULL &&
-	    txd->txrate == ieee80211_node_get_txrate_dot11rate(ni)) {
+	/*
+	 * Feed rate control with every frame it picked the rate for.
+	 * For a single frame, initial_rate is the rate it went out at.
+	 */
+	if (txd->txrate.type != IEEE80211_NODE_TXRATE_UNDEFINED &&
+	    ni != NULL) {
+		decoded = iwl_rate_n_flags_to_txrate(
+		    le32toh(tx_resp->initial_rate), &txr) == 0;
 		memset(&txs, 0, sizeof(txs));
 		txs.flags = IEEE80211_RATECTL_STATUS_LONG_RETRY |
 		    IEEE80211_RATECTL_STATUS_SHORT_RETRY;
 		txs.long_retries = tx_resp->failure_frame;
 		txs.short_retries = tx_resp->failure_rts;
+		if (decoded && txr.type != IEEE80211_NODE_TXRATE_VHT) {
+			txs.flags |= IEEE80211_RATECTL_STATUS_FINAL_RATE;
+			txs.final_rate = txr.dot11rate;
+		}
 		if (ok)
 			txs.status = IEEE80211_RATECTL_TX_SUCCESS;
 		else if (status == IWL_TX_STATUS_FAIL_SHORT_LIMIT)
@@ -2723,10 +2786,32 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 		else
 			txs.status = IEEE80211_RATECTL_TX_FAIL_UNSPECIFIED;
 		ieee80211_ratectl_tx_complete(ni, &txs);
+
+		/*
+		 * A frame acked on its first attempt went out at the head
+		 * of the LQ table.  If that is not the rate rate control
+		 * chose, the firmware's table is stale; re-send it after
+		 * more than 15 such reports.  OpenBSD
+		 * iwm_ht_single_rate_control(), lq_rate_mismatch.
+		 */
+		resend = 0;
+		ieee80211_node_get_txrate(ni, &cur);
+		if (ok && tx_resp->failure_frame == 0 && decoded) {
+			if (!iwl_txrate_eq(&txr, &cur)) {
+				if (++in->in_lq_rate_mismatch > 15) {
+					in->in_lq_rate_mismatch = 0;
+					resend = 1;
+				}
+			} else
+				in->in_lq_rate_mismatch = 0;
+		}
+
 		ieee80211_ratectl_rate(ni, NULL, 0);
-		if (ieee80211_node_get_txrate_dot11rate(ni) != in->in_lq_rate &&
-		    (sc->sc_flags & IWL_FLAG_STA_ACTIVE))
-			iwl_setrates(sc, in, 1);
+		ieee80211_node_get_txrate(ni, &cur);
+		if (!iwl_txrate_eq(&cur, &in->in_lq_rate))
+			resend = 1;
+		if (resend && (sc->sc_flags & IWL_FLAG_STA_ACTIVE))
+			taskqueue_enqueue(sc->sc_tq, &sc->sc_setrates_task);
 	}
 
 	txd->status = !ok;

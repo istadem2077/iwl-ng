@@ -31,7 +31,8 @@ MAC with gen2 TX queues) and are **not** supported.
 * 802.11a/b/g/n: HT20 and HT40, short GI, up to 2 spatial streams
 * Firmware scan offload (UMAC scan, adaptive dwell)
 * Rate control by net80211 (`ieee80211_ratectl`), programmed into the
-  firmware's link-quality retry table
+  firmware's link-quality retry table; a fixed legacy rate or HT MCS can
+  be set with `ifconfig wlan0 ucastrate`
 * A-MPDU **receive** (block-ack sessions in firmware, reordering by
   net80211), hardware A-MSDU de-aggregation
 * WEP/WPA/WPA2 through net80211 software crypto

@@ -1846,36 +1846,94 @@ iwl_htrate_supported(const struct ieee80211_node *ni, int mcs)
 }
 
 /*
- * Build the firmware's retry table starting at the rate currently picked
- * by net80211's rate control, falling back to lower rates.
+ * The MCS set with "ifconfig wlan0 ucastrate mcsN", or -1 when rate
+ * control picks the rate.  Only an MCS the HT peer supports is pinned.
+ * Follows OpenBSD iwm_media_change() and sc_fixed_ridx.
+ */
+int
+iwl_fixed_mcs(const struct ieee80211_node *ni)
+{
+	const struct ieee80211_txparam *tp = ni->ni_txparms;
+	int mcs;
+
+	/* IEEE80211_FIXED_RATE_NONE has the MCS bit set too. */
+	if (tp->ucastrate == IEEE80211_FIXED_RATE_NONE ||
+	    (tp->ucastrate & IEEE80211_RATE_MCS) == 0 ||
+	    (ni->ni_flags & IEEE80211_NODE_HT) == 0)
+		return (-1);
+	mcs = tp->ucastrate & IEEE80211_RATE_VAL;
+	if (!iwl_htrate_supported(ni, mcs))
+		return (-1);
+	return (mcs);
+}
+
+/*
+ * Turn a firmware rate_n_flags word into a net80211 TX rate.  Returns
+ * EINVAL for a rate this driver never programs.  Pattern: FreeBSD
+ * iwx_rs_update_node_txrate().
+ */
+int
+iwl_rate_n_flags_to_txrate(uint32_t rate_n_flags,
+    struct ieee80211_node_txrate *txr)
+{
+	uint8_t plcp;
+	int cck, ridx;
+
+	/* VHT is not advertised. */
+	if (rate_n_flags & IWL_RATE_MCS_VHT_MSK)
+		return (EINVAL);
+	if (rate_n_flags & IWL_RATE_MCS_HT_MSK) {
+		*txr = IEEE80211_NODE_TXRATE_INIT_HT(rate_n_flags &
+		    IWL_RATE_HT_MCS_INDEX_MSK);
+		return (0);
+	}
+	plcp = rate_n_flags & 0xff;
+	cck = (rate_n_flags & IWL_RATE_MCS_CCK_MSK) != 0;
+	for (ridx = 0; ridx < nitems(iwl_rates); ridx++) {
+		if (IWL_RIDX_IS_CCK(ridx) == cck &&
+		    iwl_rates[ridx].plcp == plcp) {
+			*txr = IEEE80211_NODE_TXRATE_INIT_LEGACY(
+			    iwl_rates[ridx].rate);
+			return (0);
+		}
+	}
+	return (EINVAL);
+}
+
+/*
+ * Build the firmware's retry table starting at txr, falling back to
+ * lower rates.  A fixed MCS fills the whole table, so that retries do
+ * not fall back either.
  */
 static void
 iwl_set_rate_table(struct iwl_softc *sc, struct iwl_node *in,
+    const struct ieee80211_node_txrate *txr, int fixed,
     struct iwl_lq_cmd *lq)
 {
 	struct ieee80211_node *ni = &in->in_ni;
 	struct ieee80211_rateset *rs = &ni->ni_rates;
-	struct ieee80211_node_txrate txr;
 	uint32_t tab, siso_ant;
-	int i, j = 0, ridx, ridx_min, ht40, mimo = 0;
+	int i, j = 0, ridx, ridx_min, ht40, mcs_min, mimo = 0;
 
 	siso_ant = iwl_valid_siso_ant_rate_mask(sc);
-	ieee80211_node_get_txrate(ni, &txr);
 
 	/* Lowest rate the table falls back to. */
 	ridx_min = (ni->ni_chan != IEEE80211_CHAN_ANYC &&
 	    IEEE80211_IS_CHAN_5GHZ(ni->ni_chan)) ? IWL_RIDX_OFDM : IWL_RIDX_CCK;
 
-	if (txr.type == IEEE80211_NODE_TXRATE_HT &&
-	    (ni->ni_flags & IEEE80211_NODE_HT)) {
-		int mcs = txr.mcs, mcs_min;
-
+	switch (txr->type) {
+	case IEEE80211_NODE_TXRATE_HT:
+		if ((ni->ni_flags & IEEE80211_NODE_HT) == 0) {
+			ridx = ridx_min;
+			break;
+		}
 		ht40 = in->in_phyctxt != NULL &&
 		    in->in_phyctxt->sco != IEEE80211_HTINFO_2NDCHAN_NONE &&
 		    IEEE80211_IS_CHAN_HT40(ni->ni_chan);
-		mimo = (mcs >= 8);
-		mcs_min = mimo ? 8 : 0;
-		for (i = mcs; i >= mcs_min && j < nitems(lq->rs_table); i--) {
+		mimo = (txr->mcs >= 8);
+		mcs_min = fixed ? txr->mcs : (mimo ? 8 : 0);
+		for (i = txr->mcs; i >= mcs_min && j < nitems(lq->rs_table);
+		    i--) {
 			if (!iwl_htrate_supported(ni, i))
 				continue;
 			tab = IWL_RATE_MCS_HT_MSK | (i & IWL_RATE_HT_MCS_INDEX_MSK);
@@ -1886,16 +1944,25 @@ iwl_set_rate_table(struct iwl_softc *sc, struct iwl_node *in,
 			tab |= mimo ? IWL_RATE_MCS_ANT_AB_MSK : siso_ant;
 			lq->rs_table[j++] = htole32(tab);
 		}
+		if (fixed && j > 0) {
+			while (j < nitems(lq->rs_table)) {
+				lq->rs_table[j] = lq->rs_table[0];
+				j++;
+			}
+		}
 		lq->mimo_delim = mimo ? j : 0;
 		/* Continue with legacy OFDM rates below. */
 		ridx = iwl_rate2ridx(24);	/* 12 Mbit/s */
-	} else {
-		int dot11rate = ieee80211_node_get_txrate_dot11rate(ni) &
-		    IEEE80211_RATE_VAL;
-
-		ridx = iwl_rate2ridx(dot11rate);
+		break;
+	case IEEE80211_NODE_TXRATE_LEGACY:
+		ridx = iwl_rate2ridx(txr->dot11rate & IEEE80211_RATE_VAL);
 		if (ridx < 0)
 			ridx = ridx_min;
+		break;
+	default:
+		/* No usable rate yet: walk down all rates the AP supports. */
+		ridx = IWL_RIDX_MAX;
+		break;
 	}
 
 	for (; ridx >= ridx_min && j < nitems(lq->rs_table); ridx--) {
@@ -1920,17 +1987,29 @@ iwl_set_rate_table(struct iwl_softc *sc, struct iwl_node *in,
 		lq->rs_table[j++] = htole32(tab);
 }
 
+/*
+ * Send the link quality table.  This sleeps, so the interrupt path asks
+ * for it through sc_setrates_task.
+ */
 void
-iwl_setrates(struct iwl_softc *sc, struct iwl_node *in, int async)
+iwl_setrates(struct iwl_softc *sc, struct iwl_node *in)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct iwl_lq_cmd *lq = &in->in_lq;
+	struct ieee80211_node_txrate txr;
 	struct iwl_host_cmd cmd = {
 		.id = IWL_LQ_CMD,
 		.len = { sizeof(*lq), },
 	};
+	int fixed_mcs;
 
-	cmd.flags = async ? IWL_CMD_ASYNC : 0;
+	IWL_LOCK_ASSERT(sc);
+
+	fixed_mcs = iwl_fixed_mcs(&in->in_ni);
+	if (fixed_mcs >= 0)
+		txr = IEEE80211_NODE_TXRATE_INIT_HT(fixed_mcs);
+	else
+		ieee80211_node_get_txrate(&in->in_ni, &txr);
 
 	memset(lq, 0, sizeof(*lq));
 	lq->sta_id = IWL_STATION_ID;
@@ -1938,7 +2017,7 @@ iwl_setrates(struct iwl_softc *sc, struct iwl_node *in, int async)
 	if (ic->ic_flags & IEEE80211_F_USEPROT)
 		lq->flags |= IWL_LQ_FLAG_USE_RTS_MSK;
 
-	iwl_set_rate_table(sc, in, lq);
+	iwl_set_rate_table(sc, in, &txr, fixed_mcs >= 0, lq);
 
 	if (iwl_fw_valid_tx_ant(sc) & IWL_ANT_B)
 		lq->single_stream_ant_msk = IWL_ANT_B;
@@ -1950,7 +2029,8 @@ iwl_setrates(struct iwl_softc *sc, struct iwl_node *in, int async)
 	lq->agg_disable_start_th = 3;
 	lq->agg_frame_cnt_limit = 0x3f;
 
-	in->in_lq_rate = ieee80211_node_get_txrate_dot11rate(&in->in_ni);
+	in->in_lq_rate = txr;
+	in->in_lq_rate_mismatch = 0;
 
 	cmd.data[0] = lq;
 	(void)iwl_send_cmd(sc, &cmd);
