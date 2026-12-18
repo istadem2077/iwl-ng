@@ -256,6 +256,7 @@ struct iwl_tx_data {
 	int			totlen;
 	int			status;	/* ieee80211_tx_complete() status */
 	uint8_t			txrate;	/* dot11 rate (legacy|HT MCS) */
+	uint8_t			tid;	/* tid_tspec sent in TX_CMD */
 };
 
 struct iwl_tx_ring {

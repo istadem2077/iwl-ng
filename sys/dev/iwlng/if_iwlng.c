@@ -2294,7 +2294,7 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	bus_dma_segment_t *seg, segs[IWL_MAX_SCATTER];
 	uint32_t flags, rate_flags;
 	u_int hdrlen;
-	uint8_t type, subtype, rate;
+	uint8_t type, subtype, rate, tid;
 	int i, totlen, error, pad, nsegs, ac, qid, use_lq;
 
 	IWL_LOCK_ASSERT(sc);
@@ -2303,6 +2303,19 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	hdrlen = ieee80211_anyhdrsize(wh);
 	type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
 	subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+
+	/*
+	 * The firmware keeps per-TID state, so QoS data carries its real
+	 * TID.  Only QoS data has a QoS control field to read it from.
+	 * Linux iwl_mvm_set_tx_cmd, OpenBSD iwm_tx.
+	 */
+	if (type == IEEE80211_FC0_TYPE_DATA) {
+		if (IEEE80211_QOS_HAS_SEQ(wh))
+			tid = ieee80211_gettid(wh);
+		else
+			tid = IWL_TID_NON_QOS;
+	} else
+		tid = IWL_MAX_TID_COUNT;
 
 	ac = iwl_tx_ac(m);
 	qid = IWL_DQA_MIN_MGMT_QUEUE + ac;
@@ -2396,6 +2409,17 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	} else
 		tx->pm_frame_timeout = htole16(IWL_PM_FRAME_NONE);
 
+	if (type == IEEE80211_FC0_TYPE_CTL &&
+	    subtype == IEEE80211_FC0_SUBTYPE_BAR) {
+		const struct ieee80211_frame_bar *bar = (const void *)wh;
+
+		/* A BAR is sent for the TID named in its control field. */
+		tid = (le16toh(bar->i_ctl) & IEEE80211_BAR_TID) >>
+		    IEEE80211_BAR_TID_S;
+		flags |= IWL_TX_CMD_FLG_ACK | IWL_TX_CMD_FLG_BAR;
+		tx->data_retry_limit = IWL_BAR_DFAULT_RETRY_LIMIT;
+	}
+
 	if (hdrlen & 3) {
 		/* First segment length must be a multiple of 4. */
 		flags |= IWL_TX_CMD_FLG_MH_PAD;
@@ -2438,8 +2462,7 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	}
 
 	tx->len = htole16(totlen);
-	tx->tid_tspec = (type == IEEE80211_FC0_TYPE_DATA) ?
-	    IWL_TID_NON_QOS : IWL_MAX_TID_COUNT;
+	tx->tid_tspec = tid;
 	tx->life_time = htole32(IWL_TX_CMD_LIFE_TIME_INFINITE);
 
 	/* Set physical address of "scratch area". */
@@ -2451,8 +2474,13 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	/* Copy 802.11 header in TX command. */
 	memcpy((uint8_t *)tx + sizeof(*tx), wh, hdrlen);
 
-	/* The sequence number was assigned by net80211. */
-	flags |= IWL_TX_CMD_FLG_BT_DIS | IWL_TX_CMD_FLG_SEQ_CTL;
+	/*
+	 * The sequence number was assigned by net80211.  Control frames
+	 * have no sequence control field, so SEQ_CTL stays clear for them.
+	 */
+	flags |= IWL_TX_CMD_FLG_BT_DIS;
+	if (type != IEEE80211_FC0_TYPE_CTL)
+		flags |= IWL_TX_CMD_FLG_SEQ_CTL;
 
 	tx->sec_ctl = 0;
 	tx->tx_flags |= htole32(flags);
@@ -2499,6 +2527,7 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	/* Counted as failed unless its TX response says otherwise. */
 	data->status = 1;
 	data->txrate = use_lq ? rate : 0;
+	data->tid = tid;
 
 	/* Fill TX descriptor. */
 	memset(desc, 0, sizeof(*desc));
