@@ -110,6 +110,12 @@
 #define	IWL_TX_RING_LOMARK	192
 #define	IWL_TX_RING_HIMARK	224
 #define	IWL_RX_MQ_RING_COUNT	512
+/*
+ * Most frames queued for net80211 in one interrupt pass: a full RX
+ * ring, with room for several frames per receive buffer.  Frames past
+ * this bound are dropped and counted in ic_ierrors.
+ */
+#define	IWL_RX_DELIVER_MAX	(IWL_RX_MQ_RING_COUNT * 8)
 #define	IWL_RBUF_SIZE		4096
 #define	IWL_MAX_SCATTER		20	/* TBs per TFD */
 #define	IWL_NTXQ		(IWL_DQA_MIN_MGMT_QUEUE + WME_NUM_AC)
@@ -439,6 +445,10 @@ struct iwl_softc {
 	int			sc_noise;
 	int			sc_tx_timer;
 	int			sc_sf_state;
+
+	/* ppsratecheck(9) state for TX mapping failure messages. */
+	struct timeval		sc_txmap_lasterr;
+	int			sc_txmap_errpps;
 
 	struct callout		sc_watchdog_to;
 	struct task		sc_es_task;	/* end of scan */

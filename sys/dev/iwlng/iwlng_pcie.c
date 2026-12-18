@@ -551,7 +551,7 @@ iwl_alloc_tx_ring(struct iwl_softc *sc, struct iwl_tx_ring *ring, int qid)
 {
 	bus_addr_t paddr;
 	bus_size_t size;
-	size_t maxsize;
+	size_t maxsize, maxsegsz;
 	int nsegments;
 	int i, error;
 
@@ -585,15 +585,24 @@ iwl_alloc_tx_ring(struct iwl_softc *sc, struct iwl_tx_ring *ring, int qid)
 	 */
 	if (qid == IWL_DQA_CMD_QUEUE) {
 		maxsize = IWL_RBUF_SIZE;
+		maxsegsz = IWL_RBUF_SIZE;
 		nsegments = 1;
 	} else {
-		maxsize = MCLBYTES;
+		/*
+		 * A data frame of IEEE80211_MTU_MAX plus the crypto
+		 * header and trailer does not fit in MCLBYTES.  The
+		 * hardware limit is the number of TBs per TFD, not the
+		 * total length, so allow a page in up to
+		 * IWL_MAX_SCATTER - 2 cluster-sized segments.
+		 */
+		maxsize = MJUMPAGESIZE;
+		maxsegsz = MCLBYTES;
 		nsegments = IWL_MAX_SCATTER - 2;
 	}
 
 	error = bus_dma_tag_create(sc->sc_dmat, 1, 0,
 	    BUS_SPACE_MAXADDR_32BIT, BUS_SPACE_MAXADDR, NULL, NULL, maxsize,
-	    nsegments, maxsize, 0, NULL, NULL, &ring->data_dmat);
+	    nsegments, maxsegsz, 0, NULL, NULL, &ring->data_dmat);
 	if (error != 0) {
 		device_printf(sc->sc_dev, "could not create TX buf DMA tag\n");
 		goto fail;
@@ -1971,15 +1980,18 @@ iwl_update_sched(struct iwl_softc *sc, int qid, int idx, uint8_t sta_id,
 
 	val = htole16(sta_id << 12 | len);
 
-	bus_dmamap_sync(sc->sched_dma.tag, sc->sched_dma.map,
-	    BUS_DMASYNC_PREWRITE);
-
 	/* Update TX scheduler. */
 	scd_bc_tbl[qid].tfd_offset[idx] = val;
 	if (idx < IWL_TFD_QUEUE_SIZE_BC_DUP)
 		scd_bc_tbl[qid].tfd_offset[IWL_TFD_QUEUE_SIZE_MAX + idx] = val;
+
+	/*
+	 * bus_dma(9): the CPU writes first, then PREWRITE makes them
+	 * visible to the device.  The device keeps reading the table,
+	 * so there is no POSTWRITE here.
+	 */
 	bus_dmamap_sync(sc->sched_dma.tag, sc->sched_dma.map,
-	    BUS_DMASYNC_POSTWRITE);
+	    BUS_DMASYNC_PREWRITE);
 }
 
 /*
@@ -2181,7 +2193,7 @@ iwl_notif_intr(struct iwl_softc *sc)
 {
 	struct mbufq ml;
 
-	mbufq_init(&ml, IWL_RX_MQ_RING_COUNT * 8);
+	mbufq_init(&ml, IWL_RX_DELIVER_MAX);
 	iwl_notif_intr_ml(sc, &ml);
 	if (mbufq_len(&ml) != 0) {
 		IWL_UNLOCK(sc);

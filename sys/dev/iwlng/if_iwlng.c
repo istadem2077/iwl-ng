@@ -2042,16 +2042,20 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	    segs, &nsegs, BUS_DMA_NOWAIT);
 	if (error != 0) {
 		if (error != EFBIG) {
-			device_printf(sc->sc_dev,
-			    "can't map mbuf (error %d)\n", error);
+			if (ppsratecheck(&sc->sc_txmap_lasterr,
+			    &sc->sc_txmap_errpps, 1))
+				device_printf(sc->sc_dev,
+				    "can't map mbuf (error %d)\n", error);
 			m_freem(m);
 			return (error);
 		}
 		/* Too many DMA segments, linearize mbuf. */
 		m1 = m_collapse(m, M_NOWAIT, IWL_MAX_SCATTER - 2);
 		if (m1 == NULL) {
-			device_printf(sc->sc_dev,
-			    "%s: could not defrag mbuf\n", __func__);
+			if (ppsratecheck(&sc->sc_txmap_lasterr,
+			    &sc->sc_txmap_errpps, 1))
+				device_printf(sc->sc_dev,
+				    "%s: could not defrag mbuf\n", __func__);
 			m_freem(m);
 			return (ENOBUFS);
 		}
@@ -2060,8 +2064,10 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 		error = bus_dmamap_load_mbuf_sg(ring->data_dmat, data->map, m,
 		    segs, &nsegs, BUS_DMA_NOWAIT);
 		if (error != 0) {
-			device_printf(sc->sc_dev,
-			    "can't map mbuf (error %d)\n", error);
+			if (ppsratecheck(&sc->sc_txmap_lasterr,
+			    &sc->sc_txmap_errpps, 1))
+				device_printf(sc->sc_dev,
+				    "can't map mbuf (error %d)\n", error);
 			m_freem(m);
 			return (error);
 		}
@@ -2452,7 +2458,8 @@ iwl_rx_mpdu_mq(struct iwl_softc *sc, struct mbuf *m, size_t maxlen,
 		tap->wr_rate = rxs.c_rate;
 	}
 
-	(void)mbufq_enqueue(ml, m);
+	if (mbufq_enqueue(ml, m) != 0)
+		goto drop;
 	return;
 
 drop:
