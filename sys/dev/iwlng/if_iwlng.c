@@ -244,6 +244,7 @@ static int	iwl_raw_xmit(struct ieee80211_node *, struct mbuf *,
 static void	iwl_scan_start(struct ieee80211com *);
 static void	iwl_scan_end(struct ieee80211com *);
 static void	iwl_set_channel(struct ieee80211com *);
+static void	iwl_update_chw(struct ieee80211com *);
 static void	iwl_scan_curchan(struct ieee80211_scan_state *, unsigned long);
 static void	iwl_scan_mindwell(struct ieee80211_scan_state *);
 static void	iwl_update_mcast(struct ieee80211com *);
@@ -736,6 +737,7 @@ iwl_preinit(void *arg)
 	ic->ic_update_mcast = iwl_update_mcast;
 	ic->ic_getradiocaps = iwl_getradiocaps;
 	ic->ic_set_channel = iwl_set_channel;
+	ic->ic_update_chw = iwl_update_chw;
 	ic->ic_scan_curchan = iwl_scan_curchan;
 	ic->ic_scan_mindwell = iwl_scan_mindwell;
 	ic->ic_parent = iwl_parent;
@@ -1504,8 +1506,10 @@ iwl_mac_ctxt_task(void *arg, int npending __unused)
 		return;
 	}
 	in = IWL_NODE(vap->iv_bss);
+	/* RUN->CSA keeps the firmware MAC associated (see iwl_newstate). */
 	error = iwl_mac_ctxt_cmd(sc, in, IWL_FW_CTXT_ACTION_MODIFY,
-	    vap->iv_state == IEEE80211_S_RUN);
+	    vap->iv_state == IEEE80211_S_RUN ||
+	    vap->iv_state == IEEE80211_S_CSA);
 	if (error != 0)
 		device_printf(sc->sc_dev, "failed to update MAC context "
 		    "(error %d)\n", error);
@@ -1642,6 +1646,68 @@ iwl_deauth(struct ieee80211vap *vap, struct iwl_softc *sc)
 	return (0);
 }
 
+/* Secondary channel offset of the node's (possibly HT40) channel. */
+static uint8_t
+iwl_node_sco(struct ieee80211_node *ni)
+{
+
+	if ((ni->ni_flags & IEEE80211_NODE_HT) == 0)
+		return (IEEE80211_HTINFO_2NDCHAN_NONE);
+	if (IEEE80211_IS_CHAN_HT40U(ni->ni_chan))
+		return (IEEE80211_HTINFO_2NDCHAN_ABOVE);
+	if (IEEE80211_IS_CHAN_HT40D(ni->ni_chan))
+		return (IEEE80211_HTINFO_2NDCHAN_BELOW);
+	return (IEEE80211_HTINFO_2NDCHAN_NONE);
+}
+
+/*
+ * Retune the PHY context to the node's current channel and width after a
+ * channel switch or an HT40/HT20 change while associated, then refresh the
+ * station's 40 MHz flag and the LQ table so neither keeps rates the new
+ * width does not allow.  The MAC, binding and station stay in place.
+ * Port of OpenBSD iwm_phy_ctxt_task().
+ */
+static int
+iwl_update_phy_for_node(struct iwl_softc *sc, struct iwl_node *in)
+{
+	struct ieee80211_node *ni = &in->in_ni;
+	uint8_t chains, sco;
+	int error;
+
+	IWL_LOCK_ASSERT(sc);
+
+	if (in->in_phyctxt == NULL || ni->ni_chan == IEEE80211_CHAN_ANYC)
+		return (EINVAL);
+
+	sco = iwl_node_sco(ni);
+	if (in->in_phyctxt->channel == ni->ni_chan &&
+	    in->in_phyctxt->sco == sco)
+		return (0);
+
+	/* Same RX chains as iwl_auth() and iwl_run() chose. */
+	chains = 1;
+	if ((ni->ni_flags & IEEE80211_NODE_HT) && iwl_mimo_enabled(sc))
+		chains = 2;
+	error = iwl_phy_ctxt_update(sc, in->in_phyctxt, ni->ni_chan,
+	    chains, chains, sco);
+	if (error != 0)
+		return (error);
+
+	IWL_DPRINTF(sc, IWL_DEBUG_STATE, "PHY context now on channel %d, "
+	    "sco %d\n", ieee80211_chan2ieee(&sc->sc_ic, ni->ni_chan), sco);
+
+	/* Update STA_FLG_FAT_EN_40MHZ. */
+	error = iwl_add_sta_cmd(sc, in, 1);
+	if (error != 0) {
+		device_printf(sc->sc_dev,
+		    "could not update STA (error %d)\n", error);
+		return (error);
+	}
+
+	iwl_setrates(sc, in, 0);
+	return (0);
+}
+
 static int
 iwl_run(struct ieee80211vap *vap, struct iwl_softc *sc)
 {
@@ -1657,14 +1723,9 @@ iwl_run(struct ieee80211vap *vap, struct iwl_softc *sc)
 	/* Switch to the negotiated channel width and RX chains. */
 	if (ni->ni_flags & IEEE80211_NODE_HT) {
 		uint8_t chains = iwl_mimo_enabled(sc) ? 2 : 1;
-		uint8_t sco = IEEE80211_HTINFO_2NDCHAN_NONE;
 
-		if (IEEE80211_IS_CHAN_HT40U(ni->ni_chan))
-			sco = IEEE80211_HTINFO_2NDCHAN_ABOVE;
-		else if (IEEE80211_IS_CHAN_HT40D(ni->ni_chan))
-			sco = IEEE80211_HTINFO_2NDCHAN_BELOW;
 		error = iwl_phy_ctxt_update(sc, in->in_phyctxt, ni->ni_chan,
-		    chains, chains, sco);
+		    chains, chains, iwl_node_sco(ni));
 		if (error != 0)
 			return (error);
 	}
@@ -1776,13 +1837,14 @@ iwl_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	struct ieee80211com *ic = vap->iv_ic;
 	struct iwl_softc *sc = ic->ic_softc;
 	enum ieee80211_state ostate = vap->iv_state;
-	int error = 0;
+	int error = 0, generation, stale;
 
 	IWL_DPRINTF(sc, IWL_DEBUG_STATE, "%s -> %s\n",
 	    ieee80211_state_name[ostate], ieee80211_state_name[nstate]);
 
 	IEEE80211_UNLOCK(ic);
 	IWL_LOCK(sc);
+	generation = sc->sc_generation;
 
 	if ((sc->sc_flags & IWL_FLAG_HW_INITED) == 0 &&
 	    nstate > IEEE80211_S_SCAN) {
@@ -1792,7 +1854,14 @@ iwl_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 		return (ENXIO);
 	}
 
-	if (ostate == IEEE80211_S_RUN && nstate != IEEE80211_S_RUN &&
+	/*
+	 * RUN -> CSA only blocks transmission in net80211.  As in Linux
+	 * iwlwifi, the MAC, station and quota stay in the firmware across a
+	 * channel switch; iwl_set_channel() retunes the PHY context and
+	 * CSA -> RUN below only makes sure it did.
+	 */
+	if ((ostate == IEEE80211_S_RUN || ostate == IEEE80211_S_CSA) &&
+	    nstate != IEEE80211_S_RUN && nstate != IEEE80211_S_CSA &&
 	    (sc->sc_flags & IWL_FLAG_HW_INITED))
 		(void)iwl_run_stop(vap, sc);
 
@@ -1839,7 +1908,12 @@ iwl_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 		break;
 
 	case IEEE80211_S_RUN:
-		error = iwl_run(vap, sc);
+		if (ostate == IEEE80211_S_CSA)
+			error = (sc->sc_flags & IWL_FLAG_STA_ACTIVE) ?
+			    iwl_update_phy_for_node(sc,
+			    IWL_NODE(vap->iv_bss)) : ENXIO;
+		else
+			error = iwl_run(vap, sc);
 		if (error != 0) {
 			device_printf(sc->sc_dev,
 			    "could not move to run state: %d\n", error);
@@ -1853,8 +1927,22 @@ iwl_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 		break;
 	}
 
+	/*
+	 * Host commands sleep with sc_mtx dropped.  If the device was
+	 * stopped or restarted meanwhile, the firmware state built above
+	 * is gone, and the vap may have moved while the com lock was
+	 * dropped.  Do not complete the transition then, as OpenBSD
+	 * iwm_newstate_task() gives up after iwm_stop() ran.
+	 */
+	stale = (generation != sc->sc_generation);
 	IWL_UNLOCK(sc);
 	IEEE80211_LOCK(ic);
+	if (nstate > IEEE80211_S_SCAN && (stale || vap->iv_state != ostate)) {
+		IWL_DPRINTF(sc, IWL_DEBUG_STATE, "%s -> %s aborted\n",
+		    ieee80211_state_name[ostate],
+		    ieee80211_state_name[nstate]);
+		return (ENXIO);
+	}
 	return (ivp->iv_newstate(vap, nstate, arg));
 }
 
@@ -2093,10 +2181,56 @@ iwl_endscan_task(void *arg, int pending __unused)
 		ieee80211_scan_done(vap);
 }
 
+/*
+ * Follow a change of the BSS channel or of its width while associated.
+ * net80211 calls this from ic_chan_task, ic_chw_task or
+ * ieee80211_sync_curchan(), always without the com lock held, so host
+ * commands may sleep here.  Scans are offloaded to the firmware, so
+ * there is nothing to do in the other states.
+ */
+static void
+iwl_bss_chan_update(struct ieee80211com *ic)
+{
+	struct iwl_softc *sc = ic->ic_softc;
+	struct ieee80211vap *vap;
+	struct iwl_node *in;
+	int error;
+
+	IWL_LOCK(sc);
+	vap = TAILQ_FIRST(&ic->ic_vaps);
+	if (vap == NULL || vap->iv_bss == NULL ||
+	    (vap->iv_state != IEEE80211_S_RUN &&
+	    vap->iv_state != IEEE80211_S_CSA) ||
+	    (sc->sc_flags & (IWL_FLAG_STOPPED | IWL_FLAG_DETACHING)) ||
+	    (sc->sc_flags & IWL_FLAG_STA_ACTIVE) == 0) {
+		IWL_UNLOCK(sc);
+		return;
+	}
+	in = IWL_NODE(vap->iv_bss);
+	/* A new BSS node (roaming) has no PHY context until AUTH. */
+	if (in->in_phyctxt != NULL) {
+		error = iwl_update_phy_for_node(sc, in);
+		if (error != 0)
+			device_printf(sc->sc_dev,
+			    "could not retune to new channel (error %d)\n",
+			    error);
+	}
+	IWL_UNLOCK(sc);
+}
+
 static void
 iwl_set_channel(struct ieee80211com *ic)
 {
-	/* The firmware switches channels (scan offload, PHY contexts). */
+
+	iwl_bss_chan_update(ic);
+}
+
+/* Modelled on FreeBSD rtwn_update_chw(). */
+static void
+iwl_update_chw(struct ieee80211com *ic)
+{
+
+	iwl_bss_chan_update(ic);
 }
 
 static void
