@@ -1088,8 +1088,12 @@ iwl_stop(struct iwl_softc *sc)
 	    IWL_FLAG_TE_ACTIVE);
 	sc->sc_rx_ba_sessions = 0;
 	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
-	if (vap != NULL && vap->iv_bss != NULL)
+	if (vap != NULL && vap->iv_bss != NULL) {
 		IWL_NODE(vap->iv_bss)->in_phyctxt = NULL;
+		memset(IWL_NODE(vap->iv_bss)->in_rx_baid,
+		    IWL_RX_REORDER_DATA_INVALID_BAID,
+		    sizeof(IWL_NODE(vap->iv_bss)->in_rx_baid));
+	}
 }
 
 static void
@@ -1331,6 +1335,8 @@ iwl_node_alloc(struct ieee80211vap *vap, const uint8_t mac[IEEE80211_ADDR_LEN])
 	in->in_id = IWL_DEFAULT_MACID;
 	in->in_color = IWL_DEFAULT_COLOR;
 	in->tid_disable_ampdu = 0xffff;
+	memset(in->in_rx_baid, IWL_RX_REORDER_DATA_INVALID_BAID,
+	    sizeof(in->in_rx_baid));
 	return (&in->in_ni);
 }
 
@@ -1457,6 +1463,8 @@ iwl_deauth(struct ieee80211vap *vap, struct iwl_softc *sc)
 		sc->sc_flags &= ~IWL_FLAG_STA_ACTIVE;
 		sc->sc_rx_ba_sessions = 0;
 		sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
+		memset(in->in_rx_baid, IWL_RX_REORDER_DATA_INVALID_BAID,
+		    sizeof(in->in_rx_baid));
 	}
 
 	if (sc->sc_flags & IWL_FLAG_BINDING_ACTIVE) {
@@ -1587,8 +1595,10 @@ iwl_run_stop(struct ieee80211vap *vap, struct iwl_softc *sc)
 	/* Tear down RX block ack sessions. */
 	for (tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
 		if (ni->ni_rx_ampdu[tid].rxa_flags & IEEE80211_AGGR_RUNNING)
-			(void)iwl_sta_rx_agg(sc, in, tid, 0, 0, 0);
+			(void)iwl_sta_rx_agg(sc, in, tid, 0, 0, 0, NULL);
 	}
+	memset(in->in_rx_baid, IWL_RX_REORDER_DATA_INVALID_BAID,
+	    sizeof(in->in_rx_baid));
 	sc->sc_rx_ba_sessions = 0;
 	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
 
@@ -1723,32 +1733,51 @@ iwl_ampdu_rx_start(struct ieee80211_node *ni, struct ieee80211_rx_ampdu *rap,
     int baparamset, int batimeout, int baseqctl)
 {
 	struct iwl_softc *sc = ni->ni_ic->ic_softc;
-	int tid;
+	int tid, error;
 
 	tid = _IEEE80211_MASKSHIFT(baparamset, IEEE80211_BAPS_TID);
 	if (tid >= IWL_MAX_TID_COUNT)
 		return (EINVAL);
 
 	IWL_LOCK(sc);
-	if (sc->sc_rx_ba_sessions >= IWL_MAX_RX_BA_SESSIONS ||
+	/*
+	 * Starts still queued for iwl_ba_task have not reached
+	 * sc_rx_ba_sessions yet; count them too.
+	 */
+	if (sc->sc_rx_ba_sessions + bitcount16(sc->sc_ba_start_tidmask) >=
+	    IWL_MAX_RX_BA_SESSIONS ||
 	    (sc->sc_flags & IWL_FLAG_STA_ACTIVE) == 0) {
 		IWL_UNLOCK(sc);
 		return (ENOSPC);
 	}
-	sc->sc_ba_ssn[tid] = _IEEE80211_MASKSHIFT(baseqctl,
-	    IEEE80211_BASEQ_START);
-	sc->sc_ba_winsize[tid] = _IEEE80211_MASKSHIFT(baparamset,
-	    IEEE80211_BAPS_BUFSIZ);
-	if (sc->sc_ba_winsize[tid] == 0 ||
-	    sc->sc_ba_winsize[tid] > IEEE80211_AGGR_BAWMAX)
-		sc->sc_ba_winsize[tid] = IEEE80211_AGGR_BAWMAX;
-	sc->sc_ba_start_tidmask |= (1 << tid);
-	sc->sc_ba_stop_tidmask &= ~(1 << tid);
-	taskqueue_enqueue(sc->sc_tq, &sc->sc_ba_task);
 	IWL_UNLOCK(sc);
 
-	return (sc->sc_ampdu_rx_start(ni, rap, baparamset, batimeout,
-	    baseqctl));
+	error = sc->sc_ampdu_rx_start(ni, rap, baparamset, batimeout,
+	    baseqctl);
+	if (error != 0)
+		return (error);
+
+	/*
+	 * Hand the start to iwl_ba_task only now that net80211 has set the
+	 * session up, so that the task's rollback on a firmware refusal
+	 * cannot be overwritten by net80211 marking it running afterwards.
+	 */
+	IWL_LOCK(sc);
+	if (sc->sc_flags & IWL_FLAG_STA_ACTIVE) {
+		sc->sc_ba_ssn[tid] = _IEEE80211_MASKSHIFT(baseqctl,
+		    IEEE80211_BASEQ_START);
+		sc->sc_ba_winsize[tid] = _IEEE80211_MASKSHIFT(baparamset,
+		    IEEE80211_BAPS_BUFSIZ);
+		if (sc->sc_ba_winsize[tid] == 0 ||
+		    sc->sc_ba_winsize[tid] > IEEE80211_AGGR_BAWMAX)
+			sc->sc_ba_winsize[tid] = IEEE80211_AGGR_BAWMAX;
+		sc->sc_ba_start_tidmask |= (1 << tid);
+		sc->sc_ba_stop_tidmask &= ~(1 << tid);
+		taskqueue_enqueue(sc->sc_tq, &sc->sc_ba_task);
+	}
+	IWL_UNLOCK(sc);
+
+	return (0);
 }
 
 static void
@@ -1775,7 +1804,10 @@ iwl_ba_task(void *arg, int npending __unused)
 	struct iwl_softc *sc = arg;
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211vap *vap;
+	struct ieee80211_node *ni;
 	struct iwl_node *in;
+	uint16_t args[3], failmask;
+	uint8_t baid;
 	int tid, error;
 
 	IWL_LOCK(sc);
@@ -1788,22 +1820,52 @@ iwl_ba_task(void *arg, int npending __unused)
 		return;
 	}
 	in = IWL_NODE(vap->iv_bss);
+	failmask = 0;
 	for (tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
 		if (sc->sc_ba_stop_tidmask & (1 << tid)) {
 			sc->sc_ba_stop_tidmask &= ~(1 << tid);
-			(void)iwl_sta_rx_agg(sc, in, tid, 0, 0, 0);
+			(void)iwl_sta_rx_agg(sc, in, tid, 0, 0, 0, NULL);
+			in->in_rx_baid[tid] = IWL_RX_REORDER_DATA_INVALID_BAID;
 		}
 		if (sc->sc_ba_start_tidmask & (1 << tid)) {
 			sc->sc_ba_start_tidmask &= ~(1 << tid);
 			error = iwl_sta_rx_agg(sc, in, tid, sc->sc_ba_ssn[tid],
-			    sc->sc_ba_winsize[tid], 1);
-			if (error != 0)
+			    sc->sc_ba_winsize[tid], 1, &baid);
+			if (error == 0) {
+				in->in_rx_baid[tid] = baid;
+			} else {
 				device_printf(sc->sc_dev, "could not start "
 				    "RX BA session for TID %d (error %d)\n",
 				    tid, error);
+				failmask |= (1 << tid);
+			}
 		}
 	}
+	if (failmask == 0) {
+		IWL_UNLOCK(sc);
+		return;
+	}
+
+	/*
+	 * net80211 has already accepted the ADDBA, so the peer would send
+	 * A-MPDUs that the firmware never block-acks.  Tear the session
+	 * down in net80211 and tell the peer with a DELBA.  ic_send_action
+	 * enters the TX path, so neither sc_mtx nor the com lock may be
+	 * held; the node reference keeps the BSS node alive meanwhile.
+	 */
+	ni = ieee80211_ref_node(vap->iv_bss);
 	IWL_UNLOCK(sc);
+	for (tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
+		if ((failmask & (1 << tid)) == 0)
+			continue;
+		ieee80211_ampdu_rx_stop_ext(ni, tid);
+		args[0] = tid;
+		args[1] = 0;	/* recipient */
+		args[2] = IEEE80211_REASON_UNSPECIFIED;
+		(void)ic->ic_send_action(ni, IEEE80211_ACTION_CAT_BA,
+		    IEEE80211_ACTION_BA_DELBA, args);
+	}
+	ieee80211_free_node(ni);
 }
 
 /*

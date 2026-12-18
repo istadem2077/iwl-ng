@@ -302,6 +302,7 @@ struct iwl_node {
 	uint16_t		tid_disable_ampdu;
 	struct iwl_lq_cmd	in_lq;
 	uint8_t			in_lq_rate;	/* rate the LQ was built for */
+	uint8_t			in_rx_baid[IWL_MAX_TID_COUNT];
 };
 #define	IWL_NODE(_ni)		((struct iwl_node *)(_ni))
 
@@ -660,7 +661,7 @@ int	iwl_mac_ctxt_cmd(struct iwl_softc *, struct iwl_node *, uint32_t,
 int	iwl_binding_cmd(struct iwl_softc *, struct iwl_node *, uint32_t);
 int	iwl_add_sta_cmd(struct iwl_softc *, struct iwl_node *, int);
 int	iwl_sta_rx_agg(struct iwl_softc *, struct iwl_node *, uint8_t,
-	    uint16_t, uint16_t, int);
+	    uint16_t, uint16_t, int, uint8_t *);
 int	iwl_flush_sta(struct iwl_softc *, struct iwl_node *);
 int	iwl_rm_sta_cmd(struct iwl_softc *, struct iwl_node *);
 void	iwl_protect_session(struct iwl_softc *, struct iwl_node *, uint32_t,
