@@ -357,6 +357,15 @@ struct iwl_tx_radiotap_header {
 #define	IWL_FLAG_STOPPED	0x0200	/* device is being stopped */
 #define	IWL_FLAG_BUSY		0x0400	/* init/stop in progress */
 #define	IWL_FLAG_DETACHING	0x0800
+#define	IWL_FLAG_INIT_IN_PROGRESS 0x1000 /* iwl_init_hw() running */
+
+/*
+ * Firmware restart rate limit: after IWL_RESTART_MAX restarts, each less
+ * than IWL_RESTART_WINDOW seconds after the previous one, the device is
+ * left stopped until the interface is brought down and up again.
+ */
+#define	IWL_RESTART_MAX		3
+#define	IWL_RESTART_WINDOW	60	/* seconds */
 
 /* sc_init_complete */
 #define	IWL_INIT_COMPLETE	0x01
@@ -449,6 +458,11 @@ struct iwl_softc {
 	/* ppsratecheck(9) state for TX mapping failure messages. */
 	struct timeval		sc_txmap_lasterr;
 	int			sc_txmap_errpps;
+
+	/* Firmware restart accounting (iwl_restart_task). */
+	int			sc_restart_count; /* recent restarts in a row */
+	int			sc_restart_last;  /* ticks at last restart */
+	u_int			sc_restarts;	  /* total, for sysctl */
 
 	struct callout		sc_watchdog_to;
 	struct task		sc_es_task;	/* end of scan */

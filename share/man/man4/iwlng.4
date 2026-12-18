@@ -58,6 +58,10 @@ Set to 1 to disable 802.11n.
 .Bl -tag -width indent
 .It Va dev.iwlng.%d.debug
 Bit mask of debug messages to print.
+.It Va dev.iwlng.%d.restarts
+Number of times the device was restarted after a firmware crash or
+hardware error.
+Read-only.
 .El
 .Sh EXAMPLES
 Join a WPA2 network:
@@ -73,6 +77,12 @@ The firmware image could not be found; install it as described above.
 .It "iwlng%d: fatal firmware error"
 The firmware crashed.
 The driver prints the firmware error log and restarts the device.
+.It "iwlng%d: too many firmware restarts, leaving device stopped until the interface is brought down and up"
+The firmware crashed again less than 60 seconds after each of the last
+three restarts.
+The device stays stopped until the interface is brought down and up
+with
+.Xr ifconfig 8 .
 .It "iwlng%d: device timeout"
 A transmitted frame was not completed in time; the device is restarted.
 .It "iwlng%d: radio is disabled by hardware switch"

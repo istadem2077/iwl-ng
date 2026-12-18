@@ -38,7 +38,8 @@ MAC with gen2 TX queues) and are **not** supported.
 * Firmware paging, PHY calibration DB, NVM/OTP parsing (MAC address,
   channel list, LAR regulatory), smart FIFO, thermal (CT-kill) reporting
 * BT coexistence: fixed Wi-Fi-priority mode
-* Automatic recovery from firmware crashes (error log dump + restart)
+* Automatic recovery from firmware crashes (error log dump + restart, at
+  most 3 restarts in a row less than 60 s apart)
 * rfkill switch handling, suspend/resume via net80211
 
 ## Not (yet) supported
@@ -112,6 +113,8 @@ SYSDIR=$PWD/freebsd-src/sys tools/kcheck.sh
 * On a firmware crash the driver prints the LMAC/UMAC error log
   (error id, branch link and interrupt link addresses, last host command).
   Please include it in bug reports.
+* `sysctl dev.iwlng.0.restarts` shows how often the device was restarted
+  after a firmware crash.
 * `hw.iwlng.disable_11n=1` (loader tunable) falls back to 11a/b/g.
 
 ## Source layout

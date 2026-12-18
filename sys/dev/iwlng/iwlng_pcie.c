@@ -136,6 +136,7 @@ static void	iwl_enable_fwload_interrupt(struct iwl_softc *);
 static void	iwl_enable_rfkill_int(struct iwl_softc *);
 static void	iwl_ict_reset(struct iwl_softc *);
 static void	iwl_reset_rx_ring(struct iwl_softc *, struct iwl_rx_ring *);
+static void	iwl_tx_ring_wakeup(struct iwl_tx_ring *);
 static void	iwl_reset_tx_ring(struct iwl_softc *, struct iwl_tx_ring *);
 static void	iwl_notif_intr(struct iwl_softc *);
 
@@ -629,6 +630,16 @@ fail:
 	return (error);
 }
 
+/* Wake up anybody waiting for a command on this ring. */
+static void
+iwl_tx_ring_wakeup(struct iwl_tx_ring *ring)
+{
+	int i;
+
+	for (i = 0; i < IWL_TX_RING_COUNT; i++)
+		wakeup(&ring->desc[i]);
+}
+
 static void
 iwl_reset_tx_ring(struct iwl_softc *sc, struct iwl_tx_ring *ring)
 {
@@ -651,9 +662,7 @@ iwl_reset_tx_ring(struct iwl_softc *sc, struct iwl_tx_ring *ring)
 			data->m = NULL;
 		}
 	}
-	/* Wake up anybody waiting for a command on this ring. */
-	for (i = 0; i < IWL_TX_RING_COUNT; i++)
-		wakeup(&ring->desc[i]);
+	iwl_tx_ring_wakeup(ring);
 	/* Clear TX descriptors. */
 	memset(ring->desc, 0, ring->desc_dma.size);
 	bus_dmamap_sync(ring->desc_dma.tag, ring->desc_dma.map,
@@ -1710,8 +1719,21 @@ iwl_send_cmd(struct iwl_softc *sc, struct iwl_host_cmd *hcmd)
 	for (i = 0, paylen = 0; i < nitems(hcmd->len); i++)
 		paylen += hcmd->len[i];
 
-	/* If this command waits for a response, allocate response buffer. */
 	hcmd->resp_pkt = NULL;
+
+	/* The firmware has crashed; it will not answer. */
+	if (sc->sc_flags & IWL_FLAG_HW_ERR)
+		return (ENXIO);
+
+	/*
+	 * Async commands (e.g. LQ updates) are also sent from the
+	 * interrupt path.  Never let the ring wrap onto a slot the
+	 * firmware has not completed yet.
+	 */
+	if (ring->queued >= IWL_TX_RING_COUNT - 1)
+		return (async ? ENOSPC : EBUSY);
+
+	/* If this command waits for a response, allocate response buffer. */
 	if (hcmd->flags & IWL_CMD_WANT_RESP) {
 		uint8_t *resp_buf;
 
@@ -1845,9 +1867,15 @@ iwl_send_cmd(struct iwl_softc *sc, struct iwl_host_cmd *hcmd)
 			hcmd->resp_pkt = (void *)sc->sc_cmd_resp_pkt[idx];
 			sc->sc_cmd_resp_pkt[idx] = NULL;
 		} else if (error == EWOULDBLOCK) {
-			device_printf(sc->sc_dev,
-			    "command 0x%x (idx %d) timed out\n", code, idx);
-			error = ETIMEDOUT;
+			if (generation != sc->sc_generation) {
+				/* Hardware went away while we slept. */
+				error = ENXIO;
+			} else {
+				device_printf(sc->sc_dev,
+				    "command 0x%x (idx %d) timed out\n",
+				    code, idx);
+				error = ETIMEDOUT;
+			}
 		}
 	}
 out:
@@ -2266,8 +2294,12 @@ iwl_intr(void *arg)
 		device_printf(sc->sc_dev, "fatal firmware error\n");
 		iwl_nic_error(sc);
 		sc->sc_flags |= IWL_FLAG_HW_ERR;
-		/* Wake up any sleeping command so it can bail out. */
+		/*
+		 * Wake up any sleeping command so it can bail out now
+		 * instead of waiting for its timeout.
+		 */
 		sc->sc_generation++;
+		iwl_tx_ring_wakeup(&sc->txq[sc->cmdqid]);
 		wakeup(&sc->sc_uc_intr);
 		taskqueue_enqueue(sc->sc_tq, &sc->sc_restart_task);
 		goto out;
@@ -2277,6 +2309,8 @@ iwl_intr(void *arg)
 		device_printf(sc->sc_dev, "hardware error, stopping device\n");
 		sc->sc_flags |= IWL_FLAG_HW_ERR;
 		sc->sc_generation++;
+		iwl_tx_ring_wakeup(&sc->txq[sc->cmdqid]);
+		wakeup(&sc->sc_uc_intr);
 		taskqueue_enqueue(sc->sc_tq, &sc->sc_restart_task);
 		goto out;
 	}

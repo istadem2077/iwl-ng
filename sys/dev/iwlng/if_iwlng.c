@@ -410,6 +410,10 @@ iwl_attach(device_t dev)
 	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "debug",
 	    CTLFLAG_RW, &sc->sc_debug, 0, "debug message mask");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "restarts",
+	    CTLFLAG_RD, &sc->sc_restarts, 0,
+	    "number of restarts after a firmware or hardware error");
 
 	error = iwl_pci_attach(dev);
 	if (error != 0)
@@ -1029,7 +1033,15 @@ iwl_init(struct iwl_softc *sc)
 	sc->sc_generation++;
 	sc->sc_flags &= ~(IWL_FLAG_STOPPED | IWL_FLAG_HW_ERR);
 
+	/*
+	 * A firmware crash during bring-up fails this function and leaves
+	 * the device stopped; iwl_restart_task() does not restart it.
+	 */
+	sc->sc_flags |= IWL_FLAG_INIT_IN_PROGRESS;
 	error = iwl_init_hw(sc);
+	sc->sc_flags &= ~IWL_FLAG_INIT_IN_PROGRESS;
+	if (error == 0 && (sc->sc_flags & IWL_FLAG_HW_ERR))
+		error = EIO;
 	if (error != 0) {
 		device_printf(sc->sc_dev, "could not start device (error %d)\n",
 		    error);
@@ -1147,11 +1159,17 @@ iwl_rftoggle_task(void *arg, int npending __unused)
 	}
 }
 
-/* Firmware crashed or hardware error: restart everything. */
+/*
+ * Firmware crashed or hardware error: restart everything, at most
+ * IWL_RESTART_MAX times in a row (see if_iwlngvar.h).
+ */
 static void
 iwl_restart_task(void *arg, int npending __unused)
 {
 	struct iwl_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211vap *vap;
+	int restart;
 
 	if (sc->sc_attached != 2)
 		return;
@@ -1161,12 +1179,52 @@ iwl_restart_task(void *arg, int npending __unused)
 		IWL_UNLOCK(sc);
 		return;
 	}
-	if (sc->sc_flags & IWL_FLAG_HW_INITED)
-		iwl_stop(sc);
+
+	/*
+	 * A crash while the device is being brought up or down is handled
+	 * by that path: iwl_init() fails and leaves the device stopped.
+	 * HW_INITED is only set once iwl_init_hw() has succeeded, so this
+	 * also catches a crash during a bring-up that has already failed.
+	 * Restarting here would let a firmware that crashes during
+	 * bring-up restart forever.
+	 */
+	if ((sc->sc_flags & (IWL_FLAG_BUSY | IWL_FLAG_INIT_IN_PROGRESS)) ||
+	    (sc->sc_flags & IWL_FLAG_HW_INITED) == 0) {
+		IWL_DPRINTF(sc, IWL_DEBUG_RESET,
+		    "%s: device not up, not restarting\n", __func__);
+		IWL_UNLOCK(sc);
+		return;
+	}
+	iwl_stop(sc);
+
+	if (sc->sc_restart_count > 0 &&
+	    ticks - sc->sc_restart_last >= IWL_RESTART_WINDOW * hz)
+		sc->sc_restart_count = 0;
+	if (sc->sc_restart_count >= IWL_RESTART_MAX) {
+		/* Start afresh once the user brings the interface up. */
+		sc->sc_restart_count = 0;
+		restart = 0;
+	} else {
+		sc->sc_restart_count++;
+		sc->sc_restart_last = ticks;
+		sc->sc_restarts++;
+		restart = 1;
+	}
 	IWL_UNLOCK(sc);
 
+	/* The scan died with the firmware; let net80211 finish it. */
+	vap = TAILQ_FIRST(&ic->ic_vaps);
+	if (vap != NULL && (ic->ic_flags & IEEE80211_F_SCAN))
+		ieee80211_cancel_scan(vap);
+
+	if (!restart) {
+		device_printf(sc->sc_dev, "too many firmware restarts, "
+		    "leaving device stopped until the interface is brought "
+		    "down and up\n");
+		return;
+	}
 	device_printf(sc->sc_dev, "restarting\n");
-	ieee80211_restart_all(&sc->sc_ic);
+	ieee80211_restart_all(ic);
 }
 
 static void
