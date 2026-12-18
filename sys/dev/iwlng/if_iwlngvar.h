@@ -389,7 +389,7 @@ struct iwl_softc {
 	device_t		sc_dev;
 	struct ieee80211com	sc_ic;
 	struct mtx		sc_mtx;
-	struct mbufq		sc_snd;
+	struct mbufq		sc_snd[WME_NUM_AC];
 	int			sc_flags;
 	int			sc_generation;
 	int			sc_attached;

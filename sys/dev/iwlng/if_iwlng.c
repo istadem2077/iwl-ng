@@ -392,7 +392,8 @@ iwl_attach(device_t dev)
 	sc->sc_attached = 1;
 	sc->sc_sf_state = IWL_SF_UNINIT;
 	IWL_LOCK_INIT(sc);
-	mbufq_init(&sc->sc_snd, ifqmaxlen);
+	for (txq_i = 0; txq_i < WME_NUM_AC; txq_i++)
+		mbufq_init(&sc->sc_snd[txq_i], ifqmaxlen);
 	callout_init_mtx(&sc->sc_watchdog_to, &sc->sc_mtx, 0);
 	callout_init_mtx(&sc->sc_ctkill_ch, &sc->sc_mtx, 0);
 	sc->sc_ctkill_duration = IWL_CTKILL_DURATION;
@@ -825,7 +826,8 @@ iwl_detach_local(struct iwl_softc *sc, int do_net80211)
 	/* Finished with the hardware - detach things */
 	iwl_pci_detach(dev);
 
-	mbufq_drain(&sc->sc_snd);
+	for (i = 0; i < WME_NUM_AC; i++)
+		mbufq_drain(&sc->sc_snd[i]);
 	IWL_LOCK_DESTROY(sc);
 	sc->sc_attached = 0;
 
@@ -1105,11 +1107,14 @@ iwl_xmit_queue_drain(struct iwl_softc *sc)
 {
 	struct ieee80211_node *ni;
 	struct mbuf *m;
+	int ac;
 
-	while ((m = mbufq_dequeue(&sc->sc_snd)) != NULL) {
-		ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
-		ieee80211_free_node(ni);
-		m_freem(m);
+	for (ac = 0; ac < WME_NUM_AC; ac++) {
+		while ((m = mbufq_dequeue(&sc->sc_snd[ac])) != NULL) {
+			ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
+			ieee80211_free_node(ni);
+			m_freem(m);
+		}
 	}
 }
 
@@ -2260,6 +2265,18 @@ iwl_update_mcast(struct ieee80211com *ic)
 
 #define	TB0_SIZE	16
 
+/* Pick a TX queue: data by WME access category, others on VO. */
+static int
+iwl_tx_ac(struct mbuf *m)
+{
+	const struct ieee80211_frame *wh;
+
+	wh = mtod(m, const struct ieee80211_frame *);
+	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA)
+		return (M_WME_GETAC(m));
+	return (WME_AC_VO);
+}
+
 static int
 iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 {
@@ -2287,11 +2304,7 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
 	subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
 
-	/* Pick a TX queue: data by WME access category, others on VO. */
-	if (type == IEEE80211_FC0_TYPE_DATA)
-		ac = M_WME_GETAC(m);
-	else
-		ac = WME_AC_VO;
+	ac = iwl_tx_ac(m);
 	qid = IWL_DQA_MIN_MGMT_QUEUE + ac;
 	ring = &sc->txq[qid];
 	desc = &ring->desc[ring->cur];
@@ -2529,21 +2542,34 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	return (0);
 }
 
+/*
+ * Each access category has its own software queue and TX ring.  A full
+ * ring stops only its own AC, so a busy BK or BE ring cannot hold back
+ * VO frames (which include EAPOL).  This follows the per-queue stop and
+ * wake model of Linux iwlwifi.
+ */
 static void
 iwl_start(struct iwl_softc *sc)
 {
+	static const int acs[WME_NUM_AC] = {
+		WME_AC_VO, WME_AC_VI, WME_AC_BE, WME_AC_BK
+	};
 	struct ieee80211_node *ni;
 	struct mbuf *m;
+	int i, qmsk;
 
 	IWL_LOCK_ASSERT(sc);
 
-	while (sc->qfullmsk == 0 && (m = mbufq_dequeue(&sc->sc_snd)) != NULL) {
-		ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
-		if (iwl_tx(sc, m, ni) != 0) {
-			if_inc_counter(ni->ni_vap->iv_ifp,
-			    IFCOUNTER_OERRORS, 1);
-			ieee80211_free_node(ni);
-			continue;
+	for (i = 0; i < WME_NUM_AC; i++) {
+		qmsk = 1 << (IWL_DQA_MIN_MGMT_QUEUE + acs[i]);
+		while ((sc->qfullmsk & qmsk) == 0 &&
+		    (m = mbufq_dequeue(&sc->sc_snd[acs[i]])) != NULL) {
+			ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
+			if (iwl_tx(sc, m, ni) != 0) {
+				if_inc_counter(ni->ni_vap->iv_ifp,
+				    IFCOUNTER_OERRORS, 1);
+				ieee80211_free_node(ni);
+			}
 		}
 	}
 }
@@ -2559,7 +2585,8 @@ iwl_transmit(struct ieee80211com *ic, struct mbuf *m)
 		IWL_UNLOCK(sc);
 		return (ENXIO);
 	}
-	error = mbufq_enqueue(&sc->sc_snd, m);
+	/* Queue the frame for the TX ring that iwl_tx() will use. */
+	error = mbufq_enqueue(&sc->sc_snd[iwl_tx_ac(m)], m);
 	if (error != 0) {
 		IWL_UNLOCK(sc);
 		return (error);
@@ -2584,7 +2611,12 @@ iwl_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 		m_freem(m);
 		return (ENETDOWN);
 	}
-	if (sc->qfullmsk != 0) {
+	/*
+	 * Check only the ring this frame goes to.  Management frames use
+	 * the VO ring, so a full BK or BE ring does not drop them.
+	 */
+	if ((sc->qfullmsk &
+	    (1 << (IWL_DQA_MIN_MGMT_QUEUE + iwl_tx_ac(m)))) != 0) {
 		IWL_UNLOCK(sc);
 		m_freem(m);
 		return (ENOBUFS);
@@ -2677,11 +2709,11 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 	 */
 	iwl_txq_advance(sc, ring, IWL_AGG_SSN_TO_TXQ_IDX(ssn));
 
+	/* Restart output as soon as this ring has room, whatever the others. */
 	qmsk = 1 << qid;
 	if (ring->queued < IWL_TX_RING_LOMARK && (sc->qfullmsk & qmsk) != 0) {
 		sc->qfullmsk &= ~qmsk;
-		if (sc->qfullmsk == 0)
-			iwl_start(sc);
+		iwl_start(sc);
 	}
 }
 
