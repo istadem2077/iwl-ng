@@ -36,7 +36,9 @@ MAC with gen2 TX queues) and are **not** supported.
   net80211), hardware A-MSDU de-aggregation
 * WEP/WPA/WPA2 through net80211 software crypto
 * Firmware paging, PHY calibration DB, NVM/OTP parsing (MAC address,
-  channel list, LAR regulatory), smart FIFO, thermal (CT-kill) reporting
+  channel list, LAR regulatory), smart FIFO
+* Thermal protection: on critical temperature (CT-kill) the radio is
+  turned off for a back-off time (`dev.iwlng.N.ctkill_backoff`, 5 s)
 * BT coexistence: fixed Wi-Fi-priority mode
 * Automatic recovery from firmware crashes (error log dump + restart, at
   most 3 restarts in a row less than 60 s apart)

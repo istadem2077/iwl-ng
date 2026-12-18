@@ -259,6 +259,9 @@ static void	iwl_watchdog(void *);
 static void	iwl_endscan_task(void *, int);
 static void	iwl_rftoggle_task(void *, int);
 static void	iwl_restart_task(void *, int);
+static void	iwl_ctkill_task(void *, int);
+static void	iwl_ctkill_timeout(void *);
+static void	iwl_ctkill_exit_task(void *, int);
 static void	iwl_bmiss_task(void *, int);
 static void	iwl_ba_task(void *, int);
 static void	iwl_mac_ctxt_task(void *, int);
@@ -390,9 +393,13 @@ iwl_attach(device_t dev)
 	IWL_LOCK_INIT(sc);
 	mbufq_init(&sc->sc_snd, ifqmaxlen);
 	callout_init_mtx(&sc->sc_watchdog_to, &sc->sc_mtx, 0);
+	callout_init_mtx(&sc->sc_ctkill_ch, &sc->sc_mtx, 0);
+	sc->sc_ctkill_duration = IWL_CTKILL_DURATION;
 	TASK_INIT(&sc->sc_es_task, 0, iwl_endscan_task, sc);
 	TASK_INIT(&sc->sc_rftoggle_task, 0, iwl_rftoggle_task, sc);
 	TASK_INIT(&sc->sc_restart_task, 0, iwl_restart_task, sc);
+	TASK_INIT(&sc->sc_ctkill_task, 0, iwl_ctkill_task, sc);
+	TASK_INIT(&sc->sc_ctkill_exit_task, 0, iwl_ctkill_exit_task, sc);
 	TASK_INIT(&sc->sc_bmiss_task, 0, iwl_bmiss_task, sc);
 	TASK_INIT(&sc->sc_ba_task, 0, iwl_ba_task, sc);
 	TASK_INIT(&sc->sc_mac_ctxt_task, 0, iwl_mac_ctxt_task, sc);
@@ -414,6 +421,10 @@ iwl_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "restarts",
 	    CTLFLAG_RD, &sc->sc_restarts, 0,
 	    "number of restarts after a firmware or hardware error");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ctkill_backoff", CTLFLAG_RW, &sc->sc_ctkill_duration, 0,
+	    "seconds the radio stays off after a critical temperature event");
 
 	error = iwl_pci_attach(dev);
 	if (error != 0)
@@ -761,6 +772,9 @@ iwl_detach_local(struct iwl_softc *sc, int do_net80211)
 	sc->sc_flags |= IWL_FLAG_DETACHING;
 	IWL_UNLOCK(sc);
 
+	/* The CT-kill callout enqueues a task; stop it before the drain. */
+	callout_drain(&sc->sc_ctkill_ch);
+
 	/* Our tasks become no-ops once DETACHING is set. */
 	if (sc->sc_tq != NULL)
 		taskqueue_drain_all(sc->sc_tq);
@@ -1030,6 +1044,13 @@ iwl_init(struct iwl_softc *sc)
 	if (sc->sc_flags & IWL_FLAG_HW_INITED)
 		return;
 
+	/* iwl_ctkill_exit_task() brings the radio back after the back-off. */
+	if (sc->sc_flags & IWL_FLAG_CTKILL) {
+		device_printf(sc->sc_dev, "could not start device (error %d): "
+		    "critical temperature back-off\n", ENXIO);
+		return;
+	}
+
 	sc->sc_generation++;
 	sc->sc_flags &= ~(IWL_FLAG_STOPPED | IWL_FLAG_HW_ERR);
 
@@ -1229,6 +1250,80 @@ iwl_restart_task(void *arg, int npending __unused)
 	}
 	device_printf(sc->sc_dev, "restarting\n");
 	ieee80211_restart_all(ic);
+}
+
+/*
+ * Critical temperature (CT-kill): turn the radio off and keep the device
+ * stopped until iwl_ctkill_timeout() ends the back-off.  Restarting at
+ * once would only bring up a chip that is still too hot.  The firmware
+ * does the thermal management (CT_KILL_BY_FW), so, as Linux iwlwifi does
+ * in that case, the back-off is a fixed time and the temperature is not
+ * read again before the radio comes back.
+ */
+static void
+iwl_ctkill_task(void *arg, int npending __unused)
+{
+	struct iwl_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	if (sc->sc_attached != 2 || (sc->sc_flags & IWL_FLAG_DETACHING))
+		return;
+
+	/* Takes the net80211 com lock; sc_mtx must not be held. */
+	ieee80211_suspend_all(ic);
+	ieee80211_notify_radio(ic, 0);
+
+	IWL_LOCK(sc);
+	/* Let a running iwl_parent() finish first; it cannot start again. */
+	while (sc->sc_flags & IWL_FLAG_BUSY)
+		msleep(&sc->sc_flags, &sc->sc_mtx, 0, "iwlctk", 0);
+	if ((sc->sc_flags & IWL_FLAG_DETACHING) == 0)
+		iwl_stop(sc);
+	IWL_UNLOCK(sc);
+}
+
+static void
+iwl_ctkill_timeout(void *arg)
+{
+	struct iwl_softc *sc = arg;
+
+	IWL_LOCK_ASSERT(sc);
+
+	if ((sc->sc_flags & IWL_FLAG_DETACHING) == 0)
+		taskqueue_enqueue(sc->sc_tq, &sc->sc_ctkill_exit_task);
+}
+
+static void
+iwl_ctkill_exit_task(void *arg, int npending __unused)
+{
+	struct iwl_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	IWL_LOCK(sc);
+	if ((sc->sc_flags & IWL_FLAG_DETACHING) ||
+	    (sc->sc_flags & IWL_FLAG_CTKILL) == 0) {
+		IWL_UNLOCK(sc);
+		return;
+	}
+	sc->sc_flags &= ~IWL_FLAG_CTKILL;
+	IWL_UNLOCK(sc);
+
+	/* Not attached to net80211 yet: clearing the flag is enough. */
+	if (sc->sc_attached != 2)
+		return;
+
+	device_printf(sc->sc_dev,
+	    "critical temperature back-off over, enabling radio\n");
+	ieee80211_notify_radio(ic, 1);
+	ieee80211_resume_all(ic);
+	/*
+	 * A vap brought up during the back-off (ifconfig up, rfkill release,
+	 * resume, restart) is already running, so ieee80211_resume_all()
+	 * skips it and iwl_init() refused to start the device then.  Run
+	 * iwl_parent() again; it does nothing if the device is up or no vap
+	 * is running.
+	 */
+	ieee80211_runtask(ic, &ic->ic_parent_task);
 }
 
 static void
@@ -2793,12 +2888,22 @@ iwl_rx_pkt(struct iwl_softc *sc, struct iwl_rx_data *data, struct mbufq *ml)
 
 		case IWL_WIDE_ID(IWL_PHY_OPS_GROUP, IWL_CT_KILL_NOTIFICATION): {
 			struct iwl_ct_kill_notif *notif = (void *)pkt->data;
+			u_int backoff;
 
+			if (iwl_rx_packet_payload_len(pkt) < sizeof(*notif))
+				break;
+			if (sc->sc_flags & (IWL_FLAG_CTKILL |
+			    IWL_FLAG_DETACHING))
+				break;
+			backoff = MAX(1, MIN(sc->sc_ctkill_duration,
+			    IWL_CTKILL_DURATION_MAX));
 			device_printf(sc->sc_dev, "device at critical "
-			    "temperature (%u degC), stopping device\n",
-			    le16toh(notif->temperature));
-			sc->sc_flags |= IWL_FLAG_HW_ERR;
-			taskqueue_enqueue(sc->sc_tq, &sc->sc_restart_task);
+			    "temperature (%u degC), radio off for %u s\n",
+			    le16toh(notif->temperature), backoff);
+			sc->sc_flags |= IWL_FLAG_CTKILL;
+			taskqueue_enqueue(sc->sc_tq, &sc->sc_ctkill_task);
+			callout_reset(&sc->sc_ctkill_ch, backoff * hz,
+			    iwl_ctkill_timeout, sc);
 			break;
 		}
 

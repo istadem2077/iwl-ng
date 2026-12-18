@@ -359,6 +359,16 @@ struct iwl_tx_radiotap_header {
 #define	IWL_FLAG_BUSY		0x0400	/* init/stop in progress */
 #define	IWL_FLAG_DETACHING	0x0800
 #define	IWL_FLAG_INIT_IN_PROGRESS 0x1000 /* iwl_init_hw() running */
+#define	IWL_FLAG_CTKILL		0x2000	/* CT-kill back-off running */
+
+/*
+ * CT-kill back-off: after the firmware reports critical temperature the
+ * radio stays off for this many seconds (dev.iwlng.N.ctkill_backoff) and
+ * is then turned back on.  The firmware does the thermal management
+ * itself, as with Linux iwlwifi's ct_kill_duration.
+ */
+#define	IWL_CTKILL_DURATION	5	/* seconds */
+#define	IWL_CTKILL_DURATION_MAX	3600	/* seconds */
 
 /*
  * Firmware restart rate limit: after IWL_RESTART_MAX restarts, each less
@@ -464,6 +474,12 @@ struct iwl_softc {
 	int			sc_restart_count; /* recent restarts in a row */
 	int			sc_restart_last;  /* ticks at last restart */
 	u_int			sc_restarts;	  /* total, for sysctl */
+
+	/* Critical temperature back-off (iwl_ctkill_task). */
+	u_int			sc_ctkill_duration; /* seconds */
+	struct callout		sc_ctkill_ch;
+	struct task		sc_ctkill_task;
+	struct task		sc_ctkill_exit_task;
 
 	struct callout		sc_watchdog_to;
 	struct task		sc_es_task;	/* end of scan */

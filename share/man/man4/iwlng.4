@@ -62,6 +62,12 @@ Bit mask of debug messages to print.
 Number of times the device was restarted after a firmware crash or
 hardware error.
 Read-only.
+.It Va dev.iwlng.%d.ctkill_backoff
+Number of seconds the radio stays off after the device reports a
+critical temperature
+.Pq CT-kill .
+Values are limited to 1 to 3600.
+The default is 5.
 .El
 .Sh EXAMPLES
 Join a WPA2 network:
@@ -85,6 +91,12 @@ with
 .Xr ifconfig 8 .
 .It "iwlng%d: device timeout"
 A transmitted frame was not completed in time; the device is restarted.
+.It "iwlng%d: device at critical temperature (%u degC), radio off for %u s"
+The device reached its critical temperature.
+The driver turns the radio off and stops the device for the time set by
+.Va dev.iwlng.%d.ctkill_backoff ,
+then turns the radio back on.
+The interface cannot be brought up during this time.
 .It "iwlng%d: radio is disabled by hardware switch"
 The rfkill switch is engaged.
 .El
