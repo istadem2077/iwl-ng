@@ -133,7 +133,6 @@ static void	iwl_enable_interrupts(struct iwl_softc *);
 static void	iwl_restore_interrupts(struct iwl_softc *);
 static void	iwl_disable_interrupts(struct iwl_softc *);
 static void	iwl_enable_fwload_interrupt(struct iwl_softc *);
-static void	iwl_enable_rfkill_int(struct iwl_softc *);
 static void	iwl_ict_reset(struct iwl_softc *);
 static void	iwl_reset_rx_ring(struct iwl_softc *, struct iwl_rx_ring *);
 static void	iwl_tx_ring_wakeup(struct iwl_tx_ring *);
@@ -711,7 +710,7 @@ iwl_free_tx_ring(struct iwl_softc *sc, struct iwl_tx_ring *ring)
  * Interrupt masking.
  */
 
-static void
+void
 iwl_enable_rfkill_int(struct iwl_softc *sc)
 {
 	sc->sc_intmask = IWL_CSR_INT_BIT_RF_KILL;

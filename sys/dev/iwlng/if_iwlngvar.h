@@ -466,6 +466,9 @@ struct iwl_softc {
 	int			sc_tx_timer;
 	int			sc_sf_state;
 
+	/* A vap came up under rfkill; start it on release. */
+	int			sc_rfkill_pending_start;
+
 	/* ppsratecheck(9) state for TX mapping failure messages. */
 	struct timeval		sc_txmap_lasterr;
 	int			sc_txmap_errpps;
@@ -625,6 +628,7 @@ int	iwl_rx_addbuf(struct iwl_softc *, int);
 void	iwl_free_rx_ring(struct iwl_softc *, struct iwl_rx_ring *);
 int	iwl_alloc_tx_ring(struct iwl_softc *, struct iwl_tx_ring *, int);
 void	iwl_free_tx_ring(struct iwl_softc *, struct iwl_tx_ring *);
+void	iwl_enable_rfkill_int(struct iwl_softc *);
 int	iwl_check_rfkill(struct iwl_softc *);
 int	iwl_prepare_card_hw(struct iwl_softc *);
 int	iwl_start_hw(struct iwl_softc *);

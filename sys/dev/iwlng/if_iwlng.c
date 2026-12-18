@@ -859,6 +859,30 @@ iwl_resume(device_t dev)
 
 	if (sc->sc_attached != 2)
 		return (0);
+
+	/*
+	 * The device may have lost power in suspend, and with it the
+	 * RF_KILL interrupt mask.  If it is down (no vap running, nothing
+	 * being brought up), wake it, re-arm that interrupt and resync
+	 * IWL_FLAG_RFKILL, as Linux _iwl_pci_resume() does.  Otherwise
+	 * iwl_init() or iwl_stop() does this through iwl_start_hw() or
+	 * iwl_stop_device().
+	 */
+	IWL_LOCK(sc);
+	if ((sc->sc_flags & (IWL_FLAG_DETACHING | IWL_FLAG_BUSY |
+	    IWL_FLAG_HW_INITED)) == 0) {
+		if (IWL_READ(sc, IWL_CSR_GP_CNTRL) == 0xffffffff)
+			device_printf(dev, "device not responding after "
+			    "resume\n");
+		else if (iwl_prepare_card_hw(sc) != 0)
+			device_printf(dev, "device not ready after resume\n");
+		else {
+			iwl_enable_rfkill_int(sc);
+			iwl_check_rfkill(sc);
+		}
+	}
+	IWL_UNLOCK(sc);
+
 	ieee80211_resume_all(&sc->sc_ic);
 	return (0);
 }
@@ -1140,9 +1164,20 @@ iwl_parent(struct ieee80211com *ic)
 				if (sc->sc_flags & IWL_FLAG_HW_INITED)
 					startall = 1;
 			}
+			/*
+			 * The vap stays marked running, so neither
+			 * ieee80211_resume_all() nor ieee80211_start_all()
+			 * would bring the device up once the switch is
+			 * released; iwl_rftoggle_task() has to.
+			 */
+			sc->sc_rfkill_pending_start = !startall &&
+			    (sc->sc_flags & IWL_FLAG_RFKILL) != 0;
 		}
-	} else if (sc->sc_flags & IWL_FLAG_HW_INITED)
-		iwl_stop(sc);
+	} else {
+		sc->sc_rfkill_pending_start = 0;
+		if (sc->sc_flags & IWL_FLAG_HW_INITED)
+			iwl_stop(sc);
+	}
 	sc->sc_flags &= ~IWL_FLAG_BUSY;
 	wakeup(&sc->sc_flags);
 	IWL_UNLOCK(sc);
@@ -1159,7 +1194,7 @@ iwl_rftoggle_task(void *arg, int npending __unused)
 {
 	struct iwl_softc *sc = arg;
 	struct ieee80211com *ic = &sc->sc_ic;
-	int rfkill, was_killed;
+	int pending, rfkill, was_killed;
 
 	if (sc->sc_attached != 2 || (sc->sc_flags & IWL_FLAG_DETACHING))
 		return;
@@ -1167,9 +1202,14 @@ iwl_rftoggle_task(void *arg, int npending __unused)
 	IWL_LOCK(sc);
 	was_killed = (sc->sc_flags & IWL_FLAG_RFKILL) != 0;
 	rfkill = iwl_check_rfkill(sc);
+	pending = 0;
+	if (!rfkill) {
+		pending = sc->sc_rfkill_pending_start;
+		sc->sc_rfkill_pending_start = 0;
+	}
 	IWL_UNLOCK(sc);
 
-	if (rfkill == was_killed && !rfkill)
+	if (rfkill == was_killed && !rfkill && !pending)
 		return;
 	if (rfkill) {
 		device_printf(sc->sc_dev,
@@ -1181,6 +1221,15 @@ iwl_rftoggle_task(void *arg, int npending __unused)
 		    "rfkill switch off, enabling radio\n");
 		ieee80211_resume_all(ic);
 		ieee80211_notify_radio(ic, 1);
+		/*
+		 * A vap brought up under rfkill is still marked running,
+		 * so ieee80211_resume_all() skips it.  Re-initialise the
+		 * device, as OpenBSD iwm_init_task() does on a toggle:
+		 * iwl_parent() brings it up and calls
+		 * ieee80211_start_all().
+		 */
+		if (pending)
+			ieee80211_runtask(ic, &ic->ic_parent_task);
 	}
 }
 
@@ -2847,6 +2896,13 @@ iwl_rx_pkt(struct iwl_softc *sc, struct iwl_rx_data *data, struct mbufq *ml)
 		}
 
 		case IWL_MFUART_LOAD_NOTIFICATION:
+			break;
+
+		case IWL_CARD_STATE_NOTIFICATION:
+			/* iwl_rftoggle_task() reads the switch from CSR. */
+			if ((sc->sc_flags & IWL_FLAG_DETACHING) == 0)
+				taskqueue_enqueue(sc->sc_tq,
+				    &sc->sc_rftoggle_task);
 			break;
 
 		case IWL_ALIVE:
