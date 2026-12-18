@@ -720,6 +720,34 @@ iwl_ack_rates(struct iwl_softc *sc, struct iwl_node *in, int *cck_rates,
 	*ofdm_rates = ofdm;
 }
 
+/*
+ * Rate index of the lowest basic rate of the BSS, the equivalent of
+ * OpenBSD ieee80211_min_basic_rate().  Every station of the BSS can
+ * receive it, so it is the floor of the LQ retry table.  As in
+ * iwl_ack_rates(), CCK rates count only on 2 GHz.  A BSS without basic
+ * rates falls back to 1 Mbit/s on 2 GHz and 6 Mbit/s on 5 GHz.
+ */
+static int
+iwl_min_basic_ridx(const struct ieee80211_node *ni)
+{
+	const struct ieee80211_rateset *rs = &ni->ni_rates;
+	int is2ghz, ridx, ridx_min = -1;
+
+	is2ghz = (ni->ni_chan == IEEE80211_CHAN_ANYC ||
+	    IEEE80211_IS_CHAN_2GHZ(ni->ni_chan));
+	for (ridx = is2ghz ? IWL_RIDX_CCK : IWL_RIDX_OFDM;
+	    ridx <= IWL_LAST_NON_HT_RATE; ridx++) {
+		if ((iwl_ridx2rate(rs, ridx) & IEEE80211_RATE_BASIC) == 0)
+			continue;
+		if (ridx_min == -1 ||
+		    iwl_rates[ridx].rate < iwl_rates[ridx_min].rate)
+			ridx_min = ridx;
+	}
+	if (ridx_min == -1)
+		ridx_min = is2ghz ? IWL_RIDX_CCK : IWL_RIDX_OFDM;
+	return (ridx_min);
+}
+
 /* Reciprocal of a beacon interval, as expected by the firmware. */
 static uint32_t
 iwl_reciprocal(uint32_t v)
@@ -1918,8 +1946,7 @@ iwl_set_rate_table(struct iwl_softc *sc, struct iwl_node *in,
 	siso_ant = iwl_valid_siso_ant_rate_mask(sc);
 
 	/* Lowest rate the table falls back to. */
-	ridx_min = (ni->ni_chan != IEEE80211_CHAN_ANYC &&
-	    IEEE80211_IS_CHAN_5GHZ(ni->ni_chan)) ? IWL_RIDX_OFDM : IWL_RIDX_CCK;
+	ridx_min = iwl_min_basic_ridx(ni);
 
 	switch (txr->type) {
 	case IEEE80211_NODE_TXRATE_HT:
@@ -1937,17 +1964,31 @@ iwl_set_rate_table(struct iwl_softc *sc, struct iwl_node *in,
 			if (!iwl_htrate_supported(ni, i))
 				continue;
 			tab = IWL_RATE_MCS_HT_MSK | (i & IWL_RATE_HT_MCS_INDEX_MSK);
-			if (ht40)
-				tab |= IWL_RATE_MCS_CHAN_WIDTH_40;
-			if (iwl_node_supports_sgi(in, ht40))
-				tab |= IWL_RATE_MCS_SGI_MSK;
 			tab |= mimo ? IWL_RATE_MCS_ANT_AB_MSK : siso_ant;
+			/*
+			 * Only the first two attempts use 40 MHz and SGI;
+			 * later retries fall back to the more robust 20 MHz
+			 * long-GI rate.  40 MHz frames are protected with
+			 * RTS, as in OpenBSD iwm_set_rate_table().
+			 */
+			if (j <= 1) {
+				if (ht40)
+					tab |= IWL_RATE_MCS_CHAN_WIDTH_40 |
+					    IWL_RATE_MCS_RTS_REQUIRED_MSK;
+				if (iwl_node_supports_sgi(in, ht40))
+					tab |= IWL_RATE_MCS_SGI_MSK;
+			}
 			lq->rs_table[j++] = htole32(tab);
 		}
 		if (fixed && j > 0) {
+			/* Repeat the MCS, at 20 MHz long GI after two tries. */
+			tab = le32toh(lq->rs_table[0]);
 			while (j < nitems(lq->rs_table)) {
-				lq->rs_table[j] = lq->rs_table[0];
-				j++;
+				if (j > 1)
+					tab &= ~(IWL_RATE_MCS_CHAN_WIDTH_40 |
+					    IWL_RATE_MCS_RTS_REQUIRED_MSK |
+					    IWL_RATE_MCS_SGI_MSK);
+				lq->rs_table[j++] = htole32(tab);
 			}
 		}
 		lq->mimo_delim = mimo ? j : 0;
