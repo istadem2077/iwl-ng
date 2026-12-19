@@ -517,6 +517,9 @@ struct iwl_softc {
 	struct task		sc_setrates_task;
 	uint16_t		sc_ba_start_tidmask;
 	uint16_t		sc_ba_stop_tidmask;
+	/* TX BA sessions iwl_ba_task sets up or tears down in firmware. */
+	uint16_t		sc_ba_tx_start_tidmask;
+	uint16_t		sc_ba_tx_stop_tidmask;
 	/* TX BA sessions iwl_ba_task stops in net80211 (iwl_tx()). */
 	uint16_t		sc_ba_tx_abort_tidmask;
 	uint16_t		sc_ba_ssn[IWL_MAX_TID_COUNT];
@@ -728,6 +731,8 @@ int	iwl_binding_cmd(struct iwl_softc *, struct iwl_node *, uint32_t);
 int	iwl_add_sta_cmd(struct iwl_softc *, struct iwl_node *, int);
 int	iwl_sta_rx_agg(struct iwl_softc *, struct iwl_node *, uint8_t,
 	    uint16_t, uint16_t, int, uint8_t *);
+int	iwl_sta_tx_agg(struct iwl_softc *, struct iwl_node *, uint8_t,
+	    uint16_t, int);
 int	iwl_flush_sta(struct iwl_softc *, struct iwl_node *);
 int	iwl_rm_sta_cmd(struct iwl_softc *, struct iwl_node *);
 void	iwl_protect_session(struct iwl_softc *, struct iwl_node *, uint32_t,

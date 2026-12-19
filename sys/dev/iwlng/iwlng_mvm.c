@@ -984,12 +984,17 @@ iwl_add_sta_cmd(struct iwl_softc *sc, struct iwl_node *in, int update)
 	add_sta_cmd.mac_id_n_color =
 	    htole32(IWL_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
 
-	in->tfd_queue_msk = 0;
-	for (ac = 0; ac < WME_NUM_AC; ac++)
-		in->tfd_queue_msk |= (1 << (IWL_DQA_MIN_MGMT_QUEUE + ac));
-
-	if (!update)
+	/*
+	 * An update keeps the aggregation queues and TIDs that
+	 * iwl_sta_tx_agg() set up; a new station starts without them.
+	 */
+	if (!update) {
+		in->tfd_queue_msk = 0;
+		for (ac = 0; ac < WME_NUM_AC; ac++)
+			in->tfd_queue_msk |=
+			    (1 << (IWL_DQA_MIN_MGMT_QUEUE + ac));
 		IEEE80211_ADDR_COPY(&add_sta_cmd.addr, ni->ni_bssid);
+	}
 	add_sta_cmd.add_modify = update ? 1 : 0;
 	add_sta_cmd.station_flags_msk |=
 	    htole32(IWL_STA_FLG_FAT_EN_MSK | IWL_STA_FLG_MIMO_EN_MSK);
@@ -1245,6 +1250,86 @@ iwl_flush_sta(struct iwl_softc *sc, struct iwl_node *in)
 		device_printf(sc->sc_dev, "TX queues did not drain\n");
 done:
 	(void)iwl_drain_sta(sc, in, 0);
+	return (error);
+}
+
+/*
+ * Start or stop a TX block ack session on TID tid's aggregation queue.
+ * Starting (re)configures the queue so that its ring index is ssn's;
+ * the ring must be empty for that.  Stopping keeps the queue enabled,
+ * because the firmware asserts if an aggregation queue is disabled
+ * while it still has the session.  iwm's SCD write pointer workaround,
+ * which may skip ssn, is only for devices without multi-queue RX, so
+ * here ring->cur always equals ssn's index after a start.  Port of
+ * OpenBSD iwm_sta_tx_agg(); see also Linux iwl_mvm_sta_tx_agg_oper().
+ */
+int
+iwl_sta_tx_agg(struct iwl_softc *sc, struct iwl_node *in, uint8_t tid,
+    uint16_t ssn, int start)
+{
+	struct iwl_add_sta_cmd cmd;
+	uint32_t status, qmsk;
+	uint16_t tid_disable;
+	size_t cmdsize;
+	int error, qid;
+
+	IWL_LOCK_ASSERT(sc);
+
+	if (tid >= IWL_MAX_TID_COUNT)
+		return (EINVAL);
+	qid = IWL_FIRST_AGG_TX_QUEUE + tid;
+
+	qmsk = in->tfd_queue_msk;
+	if (start) {
+		if (sc->txq[qid].queued != 0)
+			return (EBUSY);
+		error = iwl_enable_txq(sc, IWL_STATION_ID, qid,
+		    iwl_ac_to_tx_fifo[TID_TO_WME_AC(tid)], 1, tid, ssn);
+		if (error != 0)
+			return (error);
+		qmsk |= (1 << qid);
+		tid_disable = in->tid_disable_ampdu & ~(1 << tid);
+	} else {
+		/* Later ADD_STA updates must not enable the TID again. */
+		in->tid_disable_ampdu |= (1 << tid);
+		tid_disable = in->tid_disable_ampdu;
+		/* The firmware never had the queue: nothing to stop. */
+		if ((qmsk & (1 << qid)) == 0)
+			return (0);
+	}
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.sta_id = IWL_STATION_ID;
+	cmd.mac_id_n_color =
+	    htole32(IWL_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
+	cmd.add_modify = IWL_STA_MODE_MODIFY;
+	cmd.modify_mask = IWL_STA_MODIFY_QUEUES |
+	    IWL_STA_MODIFY_TID_DISABLE_TX;
+	cmd.tfd_queue_msk = htole32(qmsk);
+	cmd.tid_disable_tx = htole16(tid_disable);
+
+	status = IWL_ADD_STA_SUCCESS;
+	if (iwl_fw_has_api(sc, IWL_UCODE_TLV_API_STA_TYPE))
+		cmdsize = sizeof(cmd);
+	else
+		cmdsize = sizeof(struct iwl_add_sta_cmd_v7);
+	error = iwl_send_cmd_pdu_status(sc, IWL_ADD_STA, cmdsize, &cmd,
+	    &status);
+	if (error == 0 &&
+	    (status & IWL_ADD_STA_STATUS_MASK) != IWL_ADD_STA_SUCCESS)
+		error = EIO;
+	if (error != 0)
+		return (error);
+
+	in->tfd_queue_msk = qmsk;
+	in->tid_disable_ampdu = tid_disable;
+	if (start)
+		return (0);
+
+	/* Drop the frames still queued for the session. */
+	error = iwl_flush_tx_path(sc, 1 << qid);
+	if (error == 0)
+		error = iwl_wait_tx_queues_empty(sc, 1 << qid);
 	return (error);
 }
 

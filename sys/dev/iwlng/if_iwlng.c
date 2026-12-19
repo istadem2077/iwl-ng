@@ -1155,8 +1155,10 @@ iwl_stop(struct iwl_softc *sc)
 	sc->sc_rx_ba_sessions = 0;
 	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
 	sc->sc_ba_tx_abort_tidmask = 0;
+	sc->sc_ba_tx_start_tidmask = sc->sc_ba_tx_stop_tidmask = 0;
 	if (vap != NULL && vap->iv_bss != NULL) {
 		IWL_NODE(vap->iv_bss)->in_phyctxt = NULL;
+		IWL_NODE(vap->iv_bss)->in_agg_qready = 0;
 		memset(IWL_NODE(vap->iv_bss)->in_rx_baid,
 		    IWL_RX_REORDER_DATA_INVALID_BAID,
 		    sizeof(IWL_NODE(vap->iv_bss)->in_rx_baid));
@@ -1666,6 +1668,7 @@ iwl_deauth(struct ieee80211vap *vap, struct iwl_softc *sc)
 		sc->sc_rx_ba_sessions = 0;
 		sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
 		sc->sc_ba_tx_abort_tidmask = 0;
+		sc->sc_ba_tx_start_tidmask = sc->sc_ba_tx_stop_tidmask = 0;
 		memset(in->in_rx_baid, IWL_RX_REORDER_DATA_INVALID_BAID,
 		    sizeof(in->in_rx_baid));
 	}
@@ -1862,6 +1865,15 @@ iwl_run_stop(struct ieee80211vap *vap, struct iwl_softc *sc)
 	sc->sc_rx_ba_sessions = 0;
 	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
 	sc->sc_ba_tx_abort_tidmask = 0;
+	sc->sc_ba_tx_start_tidmask = sc->sc_ba_tx_stop_tidmask = 0;
+
+	/*
+	 * Stop putting frames on the aggregation queues.  The queues stay
+	 * enabled and in tfd_queue_msk, so iwl_flush_sta() flushes them;
+	 * the next ADD_STA update disables aggregation for every TID.
+	 */
+	in->in_agg_qready = 0;
+	in->tid_disable_ampdu = 0xffff;
 
 	error = iwl_sf_config(sc, IWL_SF_INIT_OFF);
 	if (error != 0)
@@ -2094,9 +2106,9 @@ iwl_ba_task(void *arg, int npending __unused)
 	struct ieee80211vap *vap;
 	struct ieee80211_node *ni;
 	struct iwl_node *in;
-	uint16_t args[3], failmask, abortmask;
+	uint16_t args[3], failmask, abortmask, ssn;
 	uint8_t baid;
-	int tid, error;
+	int tid, qid, error, generation;
 
 	IWL_LOCK(sc);
 	vap = TAILQ_FIRST(&ic->ic_vaps);
@@ -2105,6 +2117,7 @@ iwl_ba_task(void *arg, int npending __unused)
 	    (sc->sc_flags & IWL_FLAG_STA_ACTIVE) == 0) {
 		sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
 		sc->sc_ba_tx_abort_tidmask = 0;
+		sc->sc_ba_tx_start_tidmask = sc->sc_ba_tx_stop_tidmask = 0;
 		IWL_UNLOCK(sc);
 		return;
 	}
@@ -2130,7 +2143,49 @@ iwl_ba_task(void *arg, int npending __unused)
 			}
 		}
 	}
-	abortmask = sc->sc_ba_tx_abort_tidmask;
+
+	/*
+	 * TX BA sessions.  sc_mtx is dropped while the firmware sets up
+	 * the aggregation queue.  Marking that queue full meanwhile keeps
+	 * iwl_start() from sending, and so from numbering, frames of the
+	 * TID's AC, so the SSN read here stays the TID's next sequence
+	 * number.  Port of the TX half of OpenBSD iwm_ba_task().
+	 */
+	abortmask = 0;
+	for (tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
+		if (sc->sc_ba_tx_stop_tidmask & (1 << tid)) {
+			sc->sc_ba_tx_stop_tidmask &= ~(1 << tid);
+			in->in_agg_qready &= ~(1 << tid);
+			(void)iwl_sta_tx_agg(sc, in, tid, 0, 0);
+		}
+		if ((sc->sc_ba_tx_start_tidmask & (1 << tid)) == 0)
+			continue;
+		sc->sc_ba_tx_start_tidmask &= ~(1 << tid);
+		qid = IWL_FIRST_AGG_TX_QUEUE + tid;
+		generation = sc->sc_generation;
+		sc->qfullmsk |= (1 << qid);
+		ssn = ieee80211_tx_seqno_fetch(&in->in_ni, tid);
+		error = iwl_sta_tx_agg(sc, in, tid, ssn, 1);
+		sc->qfullmsk &= ~(1 << qid);
+		if (generation != sc->sc_generation ||
+		    (sc->sc_flags & IWL_FLAG_STA_ACTIVE) == 0)
+			break;	/* The firmware state is gone. */
+		if (error == 0 &&
+		    (ieee80211_tx_seqno_fetch(&in->in_ni, tid) != ssn ||
+		    sc->txq[qid].cur != IWL_AGG_SSN_TO_TXQ_IDX(ssn)))
+			error = EAGAIN;
+		if (error == 0) {
+			in->in_agg_ssn[tid] = ssn;
+			in->in_agg_qready |= (1 << tid);
+		} else {
+			device_printf(sc->sc_dev, "could not start TX BA "
+			    "session for TID %d (error %d)\n", tid, error);
+			abortmask |= (1 << tid);
+		}
+		iwl_start(sc);
+	}
+
+	abortmask |= sc->sc_ba_tx_abort_tidmask;
 	sc->sc_ba_tx_abort_tidmask = 0;
 	if (failmask == 0 && abortmask == 0) {
 		IWL_UNLOCK(sc);
@@ -2143,7 +2198,8 @@ iwl_ba_task(void *arg, int npending __unused)
 	 * down in net80211 and tell the peer with a DELBA.  ic_send_action
 	 * enters the TX path, so neither sc_mtx nor the com lock may be
 	 * held; the node reference keeps the BSS node alive meanwhile.
-	 * TX sessions that iwl_tx() gave up on are stopped the same way;
+	 * TX sessions that the firmware could not start or that iwl_tx()
+	 * gave up on are stopped the same way;
 	 * ieee80211_ampdu_stop() sends the DELBA itself.
 	 */
 	ni = ieee80211_ref_node(vap->iv_bss);
