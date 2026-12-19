@@ -520,7 +520,7 @@ struct iwl_softc {
 	/* TX BA sessions iwl_ba_task sets up or tears down in firmware. */
 	uint16_t		sc_ba_tx_start_tidmask;
 	uint16_t		sc_ba_tx_stop_tidmask;
-	/* TX BA sessions iwl_ba_task stops in net80211 (iwl_tx()). */
+	/* TX BA sessions iwl_ba_task stops in net80211 (iwl_tx(), BAR). */
 	uint16_t		sc_ba_tx_abort_tidmask;
 	uint16_t		sc_ba_ssn[IWL_MAX_TID_COUNT];
 	uint16_t		sc_ba_winsize[IWL_MAX_TID_COUNT];
@@ -531,6 +531,16 @@ struct iwl_softc {
 				    struct ieee80211_rx_ampdu *, int, int, int);
 	void			(*sc_ampdu_rx_stop)(struct ieee80211_node *,
 				    struct ieee80211_rx_ampdu *);
+
+	/* Saved net80211 A-MPDU TX hooks. */
+	int			(*sc_addba_request)(struct ieee80211_node *,
+				    struct ieee80211_tx_ampdu *, int, int, int);
+	int			(*sc_addba_response)(struct ieee80211_node *,
+				    struct ieee80211_tx_ampdu *, int, int, int);
+	void			(*sc_addba_stop)(struct ieee80211_node *,
+				    struct ieee80211_tx_ampdu *);
+	void			(*sc_bar_response)(struct ieee80211_node *,
+				    struct ieee80211_tx_ampdu *, int);
 
 	struct intr_config_hook	sc_preinit_hook;
 

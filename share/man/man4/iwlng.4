@@ -3,7 +3,7 @@
 .\"
 .\" Copyright (c) 2026, Ismayil Taghi-Zada
 .\"
-.Dd December 18, 2026
+.Dd December 19, 2026
 .Dt IWLNG 4
 .Os
 .Sh NAME
@@ -26,7 +26,8 @@ It is a native
 driver and does not depend on the LinuxKPI compatibility layer.
 .Pp
 The driver supports station mode, 802.11a/b/g/n with 20 and 40 MHz channels
-and up to two spatial streams, firmware scan offload and A-MPDU reception.
+and up to two spatial streams, firmware scan offload and A-MPDU reception
+and transmission.
 Transmit rates are chosen by
 .Xr net80211 4
 rate control, unless a fixed legacy rate or HT MCS is set with the
@@ -59,6 +60,9 @@ driver supports the Intel Wireless-AC 9560 with PCI device IDs
 Name of the firmware image to try before the built-in defaults.
 .It Va hw.iwlng.disable_11n
 Set to 1 to disable 802.11n.
+.It Va hw.iwlng.ampdu_tx
+Set to 0 to disable A-MPDU transmission.
+The default is 1.
 .El
 .Sh SYSCTL VARIABLES
 .Bl -tag -width indent
@@ -124,8 +128,8 @@ The
 .Nm
 driver first appeared as an out-of-tree driver in 2026.
 .Sh CAVEATS
-A-MPDU transmission, hardware crypto offload, 802.11ac and 802.11 power
-save are not supported yet.
+Hardware crypto offload, 802.11ac and 802.11 power save are not supported
+yet.
 The
 .Cm powersave
 option of

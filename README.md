@@ -35,6 +35,8 @@ MAC with gen2 TX queues) and are **not** supported.
   be set with `ifconfig wlan0 ucastrate`
 * A-MPDU **receive** (block-ack sessions in firmware, reordering by
   net80211), hardware A-MSDU de-aggregation
+* A-MPDU **transmit** (ADDBA by net80211, one aggregation queue per TID
+  in firmware); `hw.iwlng.ampdu_tx=0` (loader tunable) turns it off
 * WEP/WPA/WPA2 through net80211 software crypto
 * Firmware paging, PHY calibration DB, NVM/OTP parsing (MAC address,
   channel list, LAR regulatory), smart FIFO
@@ -47,7 +49,6 @@ MAC with gen2 TX queues) and are **not** supported.
 
 ## Not (yet) supported
 
-* A-MPDU transmit (TX aggregation)
 * Hardware crypto offload
 * 802.11ac (VHT) — the 9560 can do it; this driver is HT-only for now
 * 802.11 power save: `ifconfig wlan0 powersave` is not supported (the device

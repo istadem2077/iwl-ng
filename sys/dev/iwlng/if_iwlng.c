@@ -227,6 +227,9 @@ static SYSCTL_NODE(_hw, OID_AUTO, iwlng, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
 static int iwl_disable_11n = 0;
 SYSCTL_INT(_hw_iwlng, OID_AUTO, disable_11n, CTLFLAG_RDTUN,
     &iwl_disable_11n, 0, "disable 802.11n support");
+static int iwl_ampdu_tx = 1;
+SYSCTL_INT(_hw_iwlng, OID_AUTO, ampdu_tx, CTLFLAG_RDTUN,
+    &iwl_ampdu_tx, 0, "enable A-MPDU transmission");
 
 static int	iwl_probe(device_t);
 static int	iwl_attach(device_t);
@@ -260,6 +263,14 @@ static int	iwl_ampdu_rx_start(struct ieee80211_node *,
 		    struct ieee80211_rx_ampdu *, int, int, int);
 static void	iwl_ampdu_rx_stop(struct ieee80211_node *,
 		    struct ieee80211_rx_ampdu *);
+static int	iwl_addba_request(struct ieee80211_node *,
+		    struct ieee80211_tx_ampdu *, int, int, int);
+static int	iwl_addba_response(struct ieee80211_node *,
+		    struct ieee80211_tx_ampdu *, int, int, int);
+static void	iwl_addba_stop(struct ieee80211_node *,
+		    struct ieee80211_tx_ampdu *);
+static void	iwl_bar_response(struct ieee80211_node *,
+		    struct ieee80211_tx_ampdu *, int);
 
 static void	iwl_init(struct iwl_softc *);
 static void	iwl_stop(struct iwl_softc *);
@@ -648,10 +659,8 @@ iwl_setup_ht(struct iwl_softc *sc)
 	    IEEE80211_HTCAP_DSSSCCK40 |		/* DSSS/CCK in 40 MHz */
 	    IEEE80211_HTCAP_MAXAMSDU_3839 |	/* max A-MSDU length */
 	    IEEE80211_HTC_RXUNEQUAL;
-	/*
-	 * Note: TX aggregation (IEEE80211_HTC_AMPDU) is not offered yet;
-	 * A-MPDU reception is.
-	 */
+	if (iwl_ampdu_tx)
+		ic->ic_htcaps |= IEEE80211_HTC_AMPDU;	/* A-MPDU TX */
 
 	rx_ant = iwl_fw_valid_rx_ant(sc);
 	ic->ic_txstream = iwl_mimo_enabled(sc) ? 2 : 1;
@@ -762,6 +771,14 @@ iwl_preinit(void *arg)
 	ic->ic_ampdu_rx_start = iwl_ampdu_rx_start;
 	sc->sc_ampdu_rx_stop = ic->ic_ampdu_rx_stop;
 	ic->ic_ampdu_rx_stop = iwl_ampdu_rx_stop;
+	sc->sc_addba_request = ic->ic_addba_request;
+	ic->ic_addba_request = iwl_addba_request;
+	sc->sc_addba_response = ic->ic_addba_response;
+	ic->ic_addba_response = iwl_addba_response;
+	sc->sc_addba_stop = ic->ic_addba_stop;
+	ic->ic_addba_stop = iwl_addba_stop;
+	sc->sc_bar_response = ic->ic_bar_response;
+	ic->ic_bar_response = iwl_bar_response;
 
 	iwl_radiotap_attach(sc);
 	if (bootverbose)
@@ -2096,6 +2113,114 @@ iwl_ampdu_rx_stop(struct ieee80211_node *ni, struct ieee80211_rx_ampdu *rap)
 		IWL_UNLOCK(sc);
 	}
 	sc->sc_ampdu_rx_stop(ni, rap);
+}
+
+/*
+ * A-MPDU TX: net80211 negotiates the session with ADDBA itself; the
+ * firmware part is done by iwl_ba_task.  These hooks run in the TX and
+ * RX paths and must not sleep, so they only queue the work.  Port of
+ * FreeBSD iwn_addba_request(), iwn_addba_response(), iwn_ampdu_tx_start()
+ * and iwn_ampdu_tx_stop().
+ */
+static int
+iwl_addba_request(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap,
+    int dialogtoken, int baparamset, int batimeout)
+{
+	struct iwl_softc *sc = ni->ni_ic->ic_softc;
+	int active;
+
+	/* Only TIDs 0-7 have an aggregation queue. */
+	if (tap->txa_tid >= IWL_MAX_TID_COUNT)
+		return (0);
+	IWL_LOCK(sc);
+	active = (sc->sc_flags & IWL_FLAG_STA_ACTIVE) != 0;
+	IWL_UNLOCK(sc);
+	if (!active)
+		return (0);
+
+	return (sc->sc_addba_request(ni, tap, dialogtoken, baparamset,
+	    batimeout));
+}
+
+static int
+iwl_addba_response(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap,
+    int code, int baparamset, int batimeout)
+{
+	struct iwl_softc *sc = ni->ni_ic->ic_softc;
+	int tid = tap->txa_tid;
+	int ret;
+
+	ret = sc->sc_addba_response(ni, tap, code, baparamset, batimeout);
+
+	/*
+	 * Queue the firmware setup only once net80211 has marked the
+	 * session running, as iwl_ampdu_rx_start() does.  Until the task
+	 * is done, iwl_tx() sends the TID's frames on the AC queue.
+	 */
+	if (code != IEEE80211_STATUS_SUCCESS ||
+	    (tap->txa_flags & IEEE80211_AGGR_RUNNING) == 0 ||
+	    tid >= IWL_MAX_TID_COUNT)
+		return (ret);
+	/*
+	 * The aggregation queue and the LQ table use a fixed 64-frame
+	 * window, so a smaller peer window would be overrun; keep the TID
+	 * on the AC queue instead, as OpenBSD iwm_ampdu_tx_start() does.
+	 */
+	if (tap->txa_wnd < IWL_FRAME_LIMIT)
+		return (ret);
+	IWL_LOCK(sc);
+	if (sc->sc_flags & IWL_FLAG_STA_ACTIVE) {
+		sc->sc_ba_tx_start_tidmask |= (1 << tid);
+		taskqueue_enqueue(sc->sc_tq, &sc->sc_ba_task);
+	}
+	IWL_UNLOCK(sc);
+
+	return (ret);
+}
+
+static void
+iwl_addba_stop(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap)
+{
+	struct iwl_softc *sc = ni->ni_ic->ic_softc;
+	int tid = tap->txa_tid;
+
+	if (tid < IWL_MAX_TID_COUNT) {
+		IWL_LOCK(sc);
+		IWL_NODE(ni)->in_agg_qready &= ~(1 << tid);
+		if (sc->sc_flags & IWL_FLAG_STA_ACTIVE) {
+			sc->sc_ba_tx_stop_tidmask |= (1 << tid);
+			sc->sc_ba_tx_start_tidmask &= ~(1 << tid);
+			taskqueue_enqueue(sc->sc_tq, &sc->sc_ba_task);
+		}
+		IWL_UNLOCK(sc);
+	}
+	sc->sc_addba_stop(ni, tap);
+}
+
+static void
+iwl_bar_response(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap,
+    int status)
+{
+	struct iwl_softc *sc = ni->ni_ic->ic_softc;
+	int locked;
+
+	sc->sc_bar_response(ni, tap, status);
+	if (status == 0 || tap->txa_tid >= IWL_MAX_TID_COUNT)
+		return;
+
+	/*
+	 * The BAR was not acked, so the peer's window may be out of step
+	 * with the firmware's: stop the session.  ieee80211_ampdu_stop()
+	 * re-enters the driver, and bar_tx_complete() calls us from
+	 * iwl_txq_advance() with sc_mtx held, so iwl_ba_task does it.
+	 */
+	locked = mtx_owned(&sc->sc_mtx);
+	if (!locked)
+		IWL_LOCK(sc);
+	sc->sc_ba_tx_abort_tidmask |= (1 << tap->txa_tid);
+	taskqueue_enqueue(sc->sc_tq, &sc->sc_ba_task);
+	if (!locked)
+		IWL_UNLOCK(sc);
 }
 
 static void
