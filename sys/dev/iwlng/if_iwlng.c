@@ -880,6 +880,17 @@ iwl_suspend(device_t dev)
 
 	if (sc->sc_attached != 2)
 		return (0);
+
+	/*
+	 * Keep the CT-kill back-off from ending, and so restarting the
+	 * vaps, while the system suspends; iwl_resume() restarts it.
+	 */
+	IWL_LOCK(sc);
+	sc->sc_flags |= IWL_FLAG_SUSPENDED;
+	callout_stop(&sc->sc_ctkill_ch);
+	IWL_UNLOCK(sc);
+	taskqueue_drain(sc->sc_tq, &sc->sc_ctkill_exit_task);
+
 	ieee80211_suspend_all(&sc->sc_ic);
 	return (0);
 }
@@ -916,6 +927,11 @@ iwl_resume(device_t dev)
 			iwl_check_rfkill(sc);
 		}
 	}
+	sc->sc_flags &= ~IWL_FLAG_SUSPENDED;
+	if (sc->sc_flags & IWL_FLAG_CTKILL)
+		callout_reset(&sc->sc_ctkill_ch,
+		    MAX(1, MIN(sc->sc_ctkill_duration,
+		    IWL_CTKILL_DURATION_MAX)) * hz, iwl_ctkill_timeout, sc);
 	IWL_UNLOCK(sc);
 
 	ieee80211_resume_all(&sc->sc_ic);
@@ -1390,7 +1406,8 @@ iwl_ctkill_exit_task(void *arg, int npending __unused)
 	struct ieee80211com *ic = &sc->sc_ic;
 
 	IWL_LOCK(sc);
-	if ((sc->sc_flags & IWL_FLAG_DETACHING) ||
+	/* While suspended, iwl_resume() restarts the back-off. */
+	if ((sc->sc_flags & (IWL_FLAG_DETACHING | IWL_FLAG_SUSPENDED)) ||
 	    (sc->sc_flags & IWL_FLAG_CTKILL) == 0) {
 		IWL_UNLOCK(sc);
 		return;
@@ -2097,20 +2114,31 @@ iwl_ampdu_rx_start(struct ieee80211_node *ni, struct ieee80211_rx_ampdu *rap,
 	return (0);
 }
 
+/*
+ * net80211 also calls the BA stop hooks when it frees an HT node, with
+ * the node table lock held or, from iwl_txq_advance(), with sc_mtx held.
+ * Only the BSS node has firmware BA state; a freed node is never it, so
+ * leave sc_mtx alone for any other node.
+ */
 static void
 iwl_ampdu_rx_stop(struct ieee80211_node *ni, struct ieee80211_rx_ampdu *rap)
 {
 	struct iwl_softc *sc = ni->ni_ic->ic_softc;
 	int tid = rap - &ni->ni_rx_ampdu[0];
+	int locked;
 
-	if (tid >= 0 && tid < IWL_MAX_TID_COUNT) {
-		IWL_LOCK(sc);
+	if (tid >= 0 && tid < IWL_MAX_TID_COUNT &&
+	    ni == ni->ni_vap->iv_bss) {
+		locked = mtx_owned(&sc->sc_mtx);
+		if (!locked)
+			IWL_LOCK(sc);
 		if (sc->sc_flags & IWL_FLAG_STA_ACTIVE) {
 			sc->sc_ba_stop_tidmask |= (1 << tid);
 			sc->sc_ba_start_tidmask &= ~(1 << tid);
 			taskqueue_enqueue(sc->sc_tq, &sc->sc_ba_task);
 		}
-		IWL_UNLOCK(sc);
+		if (!locked)
+			IWL_UNLOCK(sc);
 	}
 	sc->sc_ampdu_rx_stop(ni, rap);
 }
@@ -2183,16 +2211,21 @@ iwl_addba_stop(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap)
 {
 	struct iwl_softc *sc = ni->ni_ic->ic_softc;
 	int tid = tap->txa_tid;
+	int locked;
 
-	if (tid < IWL_MAX_TID_COUNT) {
-		IWL_LOCK(sc);
+	/* See iwl_ampdu_rx_stop() for the node and lock checks. */
+	if (tid < IWL_MAX_TID_COUNT && ni == ni->ni_vap->iv_bss) {
+		locked = mtx_owned(&sc->sc_mtx);
+		if (!locked)
+			IWL_LOCK(sc);
 		IWL_NODE(ni)->in_agg_qready &= ~(1 << tid);
 		if (sc->sc_flags & IWL_FLAG_STA_ACTIVE) {
 			sc->sc_ba_tx_stop_tidmask |= (1 << tid);
 			sc->sc_ba_tx_start_tidmask &= ~(1 << tid);
 			taskqueue_enqueue(sc->sc_tq, &sc->sc_ba_task);
 		}
-		IWL_UNLOCK(sc);
+		if (!locked)
+			IWL_UNLOCK(sc);
 	}
 	sc->sc_addba_stop(ni, tap);
 }
@@ -2246,9 +2279,17 @@ iwl_ba_task(void *arg, int npending __unused)
 		IWL_UNLOCK(sc);
 		return;
 	}
-	in = IWL_NODE(vap->iv_bss);
+	/*
+	 * The firmware commands below drop sc_mtx, and a roam can replace
+	 * and free the BSS node meanwhile: hold a reference, and give up
+	 * once the node is no longer the BSS node.
+	 */
+	ni = ieee80211_ref_node(vap->iv_bss);
+	in = IWL_NODE(ni);
 	failmask = 0;
 	for (tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
+		if (ni != vap->iv_bss)
+			goto gone;
 		if (sc->sc_ba_stop_tidmask & (1 << tid)) {
 			sc->sc_ba_stop_tidmask &= ~(1 << tid);
 			(void)iwl_sta_rx_agg(sc, in, tid, 0, 0, 0, NULL);
@@ -2278,6 +2319,8 @@ iwl_ba_task(void *arg, int npending __unused)
 	 */
 	abortmask = 0;
 	for (tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
+		if (ni != vap->iv_bss)
+			goto gone;
 		if (sc->sc_ba_tx_stop_tidmask & (1 << tid)) {
 			sc->sc_ba_tx_stop_tidmask &= ~(1 << tid);
 			in->in_agg_qready &= ~(1 << tid);
@@ -2292,6 +2335,8 @@ iwl_ba_task(void *arg, int npending __unused)
 		ssn = ieee80211_tx_seqno_fetch(&in->in_ni, tid);
 		error = iwl_sta_tx_agg(sc, in, tid, ssn, 1);
 		sc->qfullmsk &= ~(1 << qid);
+		if (ni != vap->iv_bss)
+			goto gone;
 		if (generation != sc->sc_generation ||
 		    (sc->sc_flags & IWL_FLAG_STA_ACTIVE) == 0)
 			break;	/* The firmware state is gone. */
@@ -2310,10 +2355,13 @@ iwl_ba_task(void *arg, int npending __unused)
 		iwl_start(sc);
 	}
 
+	if (ni != vap->iv_bss)
+		goto gone;
 	abortmask |= sc->sc_ba_tx_abort_tidmask;
 	sc->sc_ba_tx_abort_tidmask = 0;
 	if (failmask == 0 && abortmask == 0) {
 		IWL_UNLOCK(sc);
+		ieee80211_free_node(ni);
 		return;
 	}
 
@@ -2327,7 +2375,6 @@ iwl_ba_task(void *arg, int npending __unused)
 	 * gave up on are stopped the same way;
 	 * ieee80211_ampdu_stop() sends the DELBA itself.
 	 */
-	ni = ieee80211_ref_node(vap->iv_bss);
 	IWL_UNLOCK(sc);
 	for (tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
 		if (abortmask & (1 << tid))
@@ -2342,6 +2389,15 @@ iwl_ba_task(void *arg, int npending __unused)
 		(void)ic->ic_send_action(ni, IEEE80211_ACTION_CAT_BA,
 		    IEEE80211_ACTION_BA_DELBA, args);
 	}
+	ieee80211_free_node(ni);
+	return;
+
+gone:
+	/* The work was for the old node; newstate resets the firmware. */
+	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
+	sc->sc_ba_tx_abort_tidmask = 0;
+	sc->sc_ba_tx_start_tidmask = sc->sc_ba_tx_stop_tidmask = 0;
+	IWL_UNLOCK(sc);
 	ieee80211_free_node(ni);
 }
 

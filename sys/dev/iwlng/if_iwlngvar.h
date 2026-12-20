@@ -380,6 +380,7 @@ struct iwl_tx_radiotap_header {
 #define	IWL_FLAG_DETACHING	0x0800
 #define	IWL_FLAG_INIT_IN_PROGRESS 0x1000 /* iwl_init_hw() running */
 #define	IWL_FLAG_CTKILL		0x2000	/* CT-kill back-off running */
+#define	IWL_FLAG_SUSPENDED	0x4000	/* system suspend in progress */
 
 /*
  * CT-kill back-off: after the firmware reports critical temperature the
