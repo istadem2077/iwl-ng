@@ -2867,10 +2867,13 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 		for (ridx = 0; ridx < 12; ridx++) {
 			static const uint8_t r[] = { 2, 4, 11, 22, 12, 18, 24,
 			    36, 48, 72, 96, 108 };
-			if (r[ridx] == (rate & IEEE80211_RATE_VAL))
+			if ((rate & IEEE80211_RATE_MCS) == 0 &&
+			    r[ridx] == (rate & IEEE80211_RATE_VAL))
 				break;
 		}
-		if (ridx == 12)
+		/* An MCS mgmtrate has no match here; never CCK on 5 GHz. */
+		if (ridx == 12 ||
+		    (ridx < 4 && IEEE80211_IS_CHAN_5GHZ(ni->ni_chan)))
 			ridx = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ? 4 : 0;
 		{
 			static const uint8_t plcp[] = {
@@ -3190,7 +3193,7 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 {
 	struct iwl_tx_resp *tx_resp = (void *)pkt->data;
 	struct ieee80211_ratectl_tx_status txs;
-	struct ieee80211_node_txrate txr, cur;
+	struct ieee80211_node_txrate txr, head;
 	struct iwl_tx_ring *ring;
 	struct iwl_tx_data *txd;
 	struct ieee80211_node *ni;
@@ -3272,15 +3275,19 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 
 		/*
 		 * A frame acked on its first attempt went out at the head
-		 * of the LQ table.  If that is not the rate rate control
-		 * chose, the firmware's table is stale; re-send it after
-		 * more than 15 such reports.  OpenBSD
-		 * iwm_ht_single_rate_control(), lq_rate_mismatch.
+		 * of the LQ table.  If that is not the head of the table
+		 * we last sent, the firmware's table is stale; re-send it
+		 * after more than 15 such reports.  Compare with the head,
+		 * not rate control's rate: the head differs from it when
+		 * that rate is below the minimum basic rate or is an
+		 * unsupported MCS.  OpenBSD iwm_ht_single_rate_control(),
+		 * lq_rate_mismatch.
 		 */
 		resend = 0;
-		ieee80211_node_get_txrate(ni, &cur);
-		if (ok && tx_resp->failure_frame == 0 && decoded) {
-			if (!iwl_txrate_eq(&txr, &cur)) {
+		if (ok && tx_resp->failure_frame == 0 && decoded &&
+		    iwl_rate_n_flags_to_txrate(le32toh(in->in_lq.rs_table[0]),
+		    &head) == 0) {
+			if (!iwl_txrate_eq(&txr, &head)) {
 				if (++in->in_lq_rate_mismatch > 15) {
 					in->in_lq_rate_mismatch = 0;
 					resend = 1;
