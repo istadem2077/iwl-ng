@@ -1187,7 +1187,7 @@ iwl_stop(struct iwl_softc *sc)
 	    IWL_FLAG_TE_ACTIVE);
 	sc->sc_rx_ba_sessions = 0;
 	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
-	sc->sc_ba_tx_abort_tidmask = 0;
+	sc->sc_ba_tx_abort_tidmask = sc->sc_ba_tx_bar_tidmask = 0;
 	sc->sc_ba_tx_start_tidmask = sc->sc_ba_tx_stop_tidmask = 0;
 	if (vap != NULL && vap->iv_bss != NULL) {
 		IWL_NODE(vap->iv_bss)->in_phyctxt = NULL;
@@ -1701,7 +1701,7 @@ iwl_deauth(struct ieee80211vap *vap, struct iwl_softc *sc)
 		sc->sc_flags &= ~IWL_FLAG_STA_ACTIVE;
 		sc->sc_rx_ba_sessions = 0;
 		sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
-		sc->sc_ba_tx_abort_tidmask = 0;
+		sc->sc_ba_tx_abort_tidmask = sc->sc_ba_tx_bar_tidmask = 0;
 		sc->sc_ba_tx_start_tidmask = sc->sc_ba_tx_stop_tidmask = 0;
 		memset(in->in_rx_baid, IWL_RX_REORDER_DATA_INVALID_BAID,
 		    sizeof(in->in_rx_baid));
@@ -1898,7 +1898,7 @@ iwl_run_stop(struct ieee80211vap *vap, struct iwl_softc *sc)
 	    sizeof(in->in_rx_baid));
 	sc->sc_rx_ba_sessions = 0;
 	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
-	sc->sc_ba_tx_abort_tidmask = 0;
+	sc->sc_ba_tx_abort_tidmask = sc->sc_ba_tx_bar_tidmask = 0;
 	sc->sc_ba_tx_start_tidmask = sc->sc_ba_tx_stop_tidmask = 0;
 
 	/*
@@ -2219,6 +2219,7 @@ iwl_addba_stop(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap)
 		if (!locked)
 			IWL_LOCK(sc);
 		IWL_NODE(ni)->in_agg_qready &= ~(1 << tid);
+		sc->sc_ba_tx_bar_tidmask &= ~(1 << tid);
 		if (sc->sc_flags & IWL_FLAG_STA_ACTIVE) {
 			sc->sc_ba_tx_stop_tidmask |= (1 << tid);
 			sc->sc_ba_tx_start_tidmask &= ~(1 << tid);
@@ -2264,7 +2265,8 @@ iwl_ba_task(void *arg, int npending __unused)
 	struct ieee80211vap *vap;
 	struct ieee80211_node *ni;
 	struct iwl_node *in;
-	uint16_t args[3], failmask, abortmask, ssn;
+	uint16_t args[3], failmask, abortmask, barmask, ssn;
+	uint16_t barssn[IWL_MAX_TID_COUNT];
 	uint8_t baid;
 	int tid, qid, error, generation;
 
@@ -2274,7 +2276,7 @@ iwl_ba_task(void *arg, int npending __unused)
 	    (sc->sc_flags & IWL_FLAG_DETACHING) ||
 	    (sc->sc_flags & IWL_FLAG_STA_ACTIVE) == 0) {
 		sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
-		sc->sc_ba_tx_abort_tidmask = 0;
+		sc->sc_ba_tx_abort_tidmask = sc->sc_ba_tx_bar_tidmask = 0;
 		sc->sc_ba_tx_start_tidmask = sc->sc_ba_tx_stop_tidmask = 0;
 		IWL_UNLOCK(sc);
 		return;
@@ -2359,7 +2361,10 @@ iwl_ba_task(void *arg, int npending __unused)
 		goto gone;
 	abortmask |= sc->sc_ba_tx_abort_tidmask;
 	sc->sc_ba_tx_abort_tidmask = 0;
-	if (failmask == 0 && abortmask == 0) {
+	barmask = sc->sc_ba_tx_bar_tidmask & ~abortmask;
+	sc->sc_ba_tx_bar_tidmask = 0;
+	memcpy(barssn, sc->sc_ba_tx_bar_ssn, sizeof(barssn));
+	if (failmask == 0 && abortmask == 0 && barmask == 0) {
 		IWL_UNLOCK(sc);
 		ieee80211_free_node(ni);
 		return;
@@ -2373,13 +2378,18 @@ iwl_ba_task(void *arg, int npending __unused)
 	 * held; the node reference keeps the BSS node alive meanwhile.
 	 * TX sessions that the firmware could not start or that iwl_tx()
 	 * gave up on are stopped the same way;
-	 * ieee80211_ampdu_stop() sends the DELBA itself.
+	 * ieee80211_ampdu_stop() sends the DELBA itself.  BARs that
+	 * iwl_rx_tx_cmd() asked for go out here too, as ieee80211_send_bar()
+	 * enters the TX path; it does nothing once the session has stopped.
 	 */
 	IWL_UNLOCK(sc);
 	for (tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
 		if (abortmask & (1 << tid))
 			ieee80211_ampdu_stop(ni, &ni->ni_tx_ampdu[tid],
 			    IEEE80211_REASON_UNSPECIFIED);
+		if (barmask & (1 << tid))
+			(void)ieee80211_send_bar(ni, &ni->ni_tx_ampdu[tid],
+			    barssn[tid]);
 		if ((failmask & (1 << tid)) == 0)
 			continue;
 		ieee80211_ampdu_rx_stop_ext(ni, tid);
@@ -2395,7 +2405,7 @@ iwl_ba_task(void *arg, int npending __unused)
 gone:
 	/* The work was for the old node; newstate resets the firmware. */
 	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
-	sc->sc_ba_tx_abort_tidmask = 0;
+	sc->sc_ba_tx_abort_tidmask = sc->sc_ba_tx_bar_tidmask = 0;
 	sc->sc_ba_tx_start_tidmask = sc->sc_ba_tx_stop_tidmask = 0;
 	IWL_UNLOCK(sc);
 	ieee80211_free_node(ni);
@@ -2568,6 +2578,33 @@ iwl_tx_ac(struct mbuf *m)
 	return (WME_AC_VO);
 }
 
+/*
+ * The TX ring iwl_tx() puts a frame on.  Once the firmware has a TID's
+ * aggregation queue, every frame that takes its sequence number from
+ * that TID's counter (unicast QoS data that is not QoS Null, SNS2 in
+ * ieee80211_output_seqno_assign()) goes there, whether net80211 marked
+ * it M_AMPDU_MPDU or not.  A frame encapsulated before the session ran
+ * carries no mark; on the AC queue it would use up the number the
+ * aggregation ring expects next.  OpenBSD iwm_tx(), Linux
+ * iwl_mvm_tx_mpdu().
+ */
+static int
+iwl_tx_qid(struct iwl_node *in, struct mbuf *m)
+{
+	const struct ieee80211_frame *wh;
+	int tid;
+
+	wh = mtod(m, const struct ieee80211_frame *);
+	if (IEEE80211_QOS_HAS_SEQ(wh) && !IEEE80211_IS_QOS_NULL(wh) &&
+	    !IEEE80211_IS_MULTICAST(wh->i_addr1)) {
+		tid = ieee80211_gettid(wh);
+		if (tid < IWL_MAX_TID_COUNT &&
+		    (in->in_agg_qready & (1 << tid)) != 0)
+			return (IWL_FIRST_AGG_TX_QUEUE + tid);
+	}
+	return (IWL_DQA_MIN_MGMT_QUEUE + iwl_tx_ac(m));
+}
+
 static int
 iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 {
@@ -2589,7 +2626,7 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	uint32_t flags, rate_flags;
 	u_int hdrlen;
 	uint8_t type, subtype, rate, tid;
-	int i, totlen, error, pad, nsegs, ac, qid, use_lq, agg;
+	int i, totlen, error, pad, nsegs, qid, use_lq, agg;
 
 	IWL_LOCK_ASSERT(sc);
 
@@ -2612,20 +2649,12 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 		tid = IWL_MAX_TID_COUNT;
 
 	/*
-	 * net80211 marks QoS data of a running TX BA session with
-	 * M_AMPDU_MPDU.  Such a frame goes to its TID's aggregation queue
-	 * once the firmware has that queue set up.  Until then (net80211
-	 * marks the session running before the firmware setup is done) it
-	 * goes to the AC queue as a normal frame.  OpenBSD iwm_tx(),
-	 * Linux iwl_mvm_tx_mpdu().
+	 * Until the firmware has set up a TID's aggregation queue
+	 * (net80211 marks the session running before that), the TID's
+	 * frames go to the AC queue as normal frames.
 	 */
-	ac = iwl_tx_ac(m);
-	qid = IWL_DQA_MIN_MGMT_QUEUE + ac;
-	agg = (m->m_flags & M_AMPDU_MPDU) != 0 &&
-	    type == IEEE80211_FC0_TYPE_DATA && IEEE80211_QOS_HAS_SEQ(wh) &&
-	    (in->in_agg_qready & (1 << tid)) != 0;
-	if (agg)
-		qid = IWL_FIRST_AGG_TX_QUEUE + tid;
+	qid = iwl_tx_qid(in, m);
+	agg = qid >= IWL_FIRST_AGG_TX_QUEUE;
 	ring = &sc->txq[qid];
 	desc = &ring->desc[ring->cur];
 	data = &ring->data[ring->cur];
@@ -3022,8 +3051,7 @@ iwl_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 	 * Check only the ring this frame goes to.  Management frames use
 	 * the VO ring, so a full BK or BE ring does not drop them.
 	 */
-	if ((sc->qfullmsk &
-	    (1 << (IWL_DQA_MIN_MGMT_QUEUE + iwl_tx_ac(m)))) != 0) {
+	if ((sc->qfullmsk & (1 << iwl_tx_qid(IWL_NODE(ni), m))) != 0) {
 		IWL_UNLOCK(sc);
 		m_freem(m);
 		return (ENOBUFS);
@@ -3219,6 +3247,25 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 	}
 
 	txd->status = !ok;
+
+	/*
+	 * On an aggregation queue a single frame is the firmware's last
+	 * try at a subframe.  If it failed, the firmware's window moves
+	 * past it to ssn; send a BAR so that the peer's reorder buffer
+	 * stops waiting for it.  Not for frames the firmware flushed or
+	 * filtered.  iwl_ba_task sends it, since ieee80211_send_bar()
+	 * enters the TX path.  OpenBSD iwm_ampdu_tx_done(), Linux
+	 * iwl_mvm_rx_tx_cmd_single().
+	 */
+	if (!ok && qid >= IWL_FIRST_AGG_TX_QUEUE && ni != NULL &&
+	    status != IWL_TX_STATUS_FAIL_FIFO_FLUSHED &&
+	    status != IWL_TX_STATUS_FAIL_DRAIN_FLOW &&
+	    status != IWL_TX_STATUS_FAIL_DEST_PS &&
+	    (in->in_agg_qready & (1 << txd->tid)) != 0) {
+		sc->sc_ba_tx_bar_ssn[txd->tid] = ssn;
+		sc->sc_ba_tx_bar_tidmask |= 1 << txd->tid;
+		taskqueue_enqueue(sc->sc_tq, &sc->sc_ba_task);
+	}
 
 	/*
 	 * Even on a non-aggregation queue, free only the frames before

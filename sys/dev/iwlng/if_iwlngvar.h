@@ -523,6 +523,9 @@ struct iwl_softc {
 	uint16_t		sc_ba_tx_stop_tidmask;
 	/* TX BA sessions iwl_ba_task stops in net80211 (iwl_tx(), BAR). */
 	uint16_t		sc_ba_tx_abort_tidmask;
+	/* TIDs iwl_ba_task sends a BAR for, with its start sequence. */
+	uint16_t		sc_ba_tx_bar_tidmask;
+	uint16_t		sc_ba_tx_bar_ssn[IWL_MAX_TID_COUNT];
 	uint16_t		sc_ba_ssn[IWL_MAX_TID_COUNT];
 	uint16_t		sc_ba_winsize[IWL_MAX_TID_COUNT];
 	struct taskqueue	*sc_tq;
