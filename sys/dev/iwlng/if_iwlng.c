@@ -1192,9 +1192,6 @@ iwl_stop(struct iwl_softc *sc)
 	if (vap != NULL && vap->iv_bss != NULL) {
 		IWL_NODE(vap->iv_bss)->in_phyctxt = NULL;
 		IWL_NODE(vap->iv_bss)->in_agg_qready = 0;
-		memset(IWL_NODE(vap->iv_bss)->in_rx_baid,
-		    IWL_RX_REORDER_DATA_INVALID_BAID,
-		    sizeof(IWL_NODE(vap->iv_bss)->in_rx_baid));
 	}
 }
 
@@ -1544,8 +1541,6 @@ iwl_node_alloc(struct ieee80211vap *vap, const uint8_t mac[IEEE80211_ADDR_LEN])
 	in->in_id = IWL_DEFAULT_MACID;
 	in->in_color = IWL_DEFAULT_COLOR;
 	in->tid_disable_ampdu = 0xffff;
-	memset(in->in_rx_baid, IWL_RX_REORDER_DATA_INVALID_BAID,
-	    sizeof(in->in_rx_baid));
 	return (&in->in_ni);
 }
 
@@ -1705,8 +1700,6 @@ iwl_deauth(struct ieee80211vap *vap, struct iwl_softc *sc)
 		sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
 		sc->sc_ba_tx_abort_tidmask = sc->sc_ba_tx_bar_tidmask = 0;
 		sc->sc_ba_tx_start_tidmask = sc->sc_ba_tx_stop_tidmask = 0;
-		memset(in->in_rx_baid, IWL_RX_REORDER_DATA_INVALID_BAID,
-		    sizeof(in->in_rx_baid));
 	}
 
 	if (sc->sc_flags & IWL_FLAG_BINDING_ACTIVE) {
@@ -1894,10 +1887,8 @@ iwl_run_stop(struct ieee80211vap *vap, struct iwl_softc *sc)
 	/* Tear down RX block ack sessions. */
 	for (tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
 		if (ni->ni_rx_ampdu[tid].rxa_flags & IEEE80211_AGGR_RUNNING)
-			(void)iwl_sta_rx_agg(sc, in, tid, 0, 0, 0, NULL);
+			(void)iwl_sta_rx_agg(sc, in, tid, 0, 0, 0);
 	}
-	memset(in->in_rx_baid, IWL_RX_REORDER_DATA_INVALID_BAID,
-	    sizeof(in->in_rx_baid));
 	sc->sc_rx_ba_sessions = 0;
 	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
 	sc->sc_ba_tx_abort_tidmask = sc->sc_ba_tx_bar_tidmask = 0;
@@ -2302,7 +2293,6 @@ iwl_ba_task(void *arg, int npending __unused)
 	struct ieee80211_tx_ampdu *tap;
 	uint16_t args[3], failmask, abortmask, barmask, ssn;
 	uint16_t barssn[IWL_MAX_TID_COUNT];
-	uint8_t baid;
 	int tid, qid, error, generation;
 
 	IWL_LOCK(sc);
@@ -2329,16 +2319,13 @@ iwl_ba_task(void *arg, int npending __unused)
 			goto gone;
 		if (sc->sc_ba_stop_tidmask & (1 << tid)) {
 			sc->sc_ba_stop_tidmask &= ~(1 << tid);
-			(void)iwl_sta_rx_agg(sc, in, tid, 0, 0, 0, NULL);
-			in->in_rx_baid[tid] = IWL_RX_REORDER_DATA_INVALID_BAID;
+			(void)iwl_sta_rx_agg(sc, in, tid, 0, 0, 0);
 		}
 		if (sc->sc_ba_start_tidmask & (1 << tid)) {
 			sc->sc_ba_start_tidmask &= ~(1 << tid);
 			error = iwl_sta_rx_agg(sc, in, tid, sc->sc_ba_ssn[tid],
-			    sc->sc_ba_winsize[tid], 1, &baid);
-			if (error == 0) {
-				in->in_rx_baid[tid] = baid;
-			} else {
+			    sc->sc_ba_winsize[tid], 1);
+			if (error != 0) {
 				device_printf(sc->sc_dev, "could not start "
 				    "RX BA session for TID %d (error %d)\n",
 				    tid, error);
@@ -2382,7 +2369,6 @@ iwl_ba_task(void *arg, int npending __unused)
 		    sc->txq[qid].cur != IWL_AGG_SSN_TO_TXQ_IDX(ssn)))
 			error = EAGAIN;
 		if (error == 0) {
-			in->in_agg_ssn[tid] = ssn;
 			in->in_agg_qready |= (1 << tid);
 		} else {
 			device_printf(sc->sc_dev, "could not start TX BA "

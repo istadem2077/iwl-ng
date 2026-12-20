@@ -315,14 +315,12 @@ struct iwl_node {
 	/* Rate control's rate the LQ was built for. */
 	struct ieee80211_node_txrate in_lq_rate;
 	int			in_lq_rate_mismatch;
-	uint8_t			in_rx_baid[IWL_MAX_TID_COUNT];
 	/*
 	 * TIDs whose aggregation queue (IWL_FIRST_AGG_TX_QUEUE + tid) is
-	 * set up in the firmware, and the SSN it was enabled with.  Only
-	 * then does iwl_tx() put the TID's A-MPDU frames on that queue.
+	 * set up in the firmware.  Only then does iwl_tx() put the TID's
+	 * A-MPDU frames on that queue.
 	 */
 	uint16_t		in_agg_qready;
-	uint16_t		in_agg_ssn[IWL_MAX_TID_COUNT];
 };
 #define	IWL_NODE(_ni)		((struct iwl_node *)(_ni))
 
@@ -744,7 +742,7 @@ int	iwl_mac_ctxt_cmd(struct iwl_softc *, struct iwl_node *, uint32_t,
 int	iwl_binding_cmd(struct iwl_softc *, struct iwl_node *, uint32_t);
 int	iwl_add_sta_cmd(struct iwl_softc *, struct iwl_node *, int);
 int	iwl_sta_rx_agg(struct iwl_softc *, struct iwl_node *, uint8_t,
-	    uint16_t, uint16_t, int, uint8_t *);
+	    uint16_t, uint16_t, int);
 int	iwl_sta_tx_agg(struct iwl_softc *, struct iwl_node *, uint8_t,
 	    uint16_t, int);
 int	iwl_flush_sta(struct iwl_softc *, struct iwl_node *);

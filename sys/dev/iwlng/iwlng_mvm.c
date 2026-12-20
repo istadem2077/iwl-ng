@@ -1104,11 +1104,11 @@ iwl_add_aux_sta(struct iwl_softc *sc)
 /*
  * Tell the firmware about an RX block ack agreement (it then sends the
  * block acks); reordering itself is left to net80211.  On a successful
- * start the BAID the firmware assigned is stored in *baidp, if non-NULL.
+ * start the BAID the firmware assigned is only logged.
  */
 int
 iwl_sta_rx_agg(struct iwl_softc *sc, struct iwl_node *in, uint8_t tid,
-    uint16_t ssn, uint16_t winsize, int start, uint8_t *baidp)
+    uint16_t ssn, uint16_t winsize, int start)
 {
 	struct iwl_add_sta_cmd cmd;
 	uint32_t status;
@@ -1148,9 +1148,10 @@ iwl_sta_rx_agg(struct iwl_softc *sc, struct iwl_node *in, uint8_t tid,
 	if (error == 0) {
 		if (start) {
 			sc->sc_rx_ba_sessions++;
-			if (baidp != NULL)
-				*baidp = (status & IWL_ADD_STA_BAID_MASK) >>
-				    IWL_ADD_STA_BAID_SHIFT;
+			IWL_DPRINTF(sc, IWL_DEBUG_CMD,
+			    "RX BA TID %d: BAID %d\n", tid,
+			    (status & IWL_ADD_STA_BAID_MASK) >>
+			    IWL_ADD_STA_BAID_SHIFT);
 		} else if (sc->sc_rx_ba_sessions > 0)
 			sc->sc_rx_ba_sessions--;
 	}
