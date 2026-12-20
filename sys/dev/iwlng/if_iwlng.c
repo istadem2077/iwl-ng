@@ -1352,6 +1352,8 @@ iwl_restart_task(void *arg, int npending __unused)
 		device_printf(sc->sc_dev, "too many firmware restarts, "
 		    "leaving device stopped until the interface is brought "
 		    "down and up\n");
+		/* Take the vaps to INIT so the link goes down too. */
+		ieee80211_stop_all(ic);
 		return;
 	}
 	device_printf(sc->sc_dev, "restarting\n");
@@ -2019,8 +2021,17 @@ iwl_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 		if (error != 0) {
 			device_printf(sc->sc_dev,
 			    "could not move to run state: %d\n", error);
+			stale = (generation != sc->sc_generation);
 			IWL_UNLOCK(sc);
 			IEEE80211_LOCK(ic);
+			/*
+			 * net80211 already completed the switch, so nothing
+			 * moves the vap out of CSA, not even a beacon miss
+			 * (iwl_bmiss_task()).  Rejoin, unless a stop or
+			 * restart is already taking the vap down.
+			 */
+			if (ostate == IEEE80211_S_CSA && !stale)
+				ieee80211_restart_all(ic);
 			return (error);
 		}
 		break;
@@ -2052,10 +2063,27 @@ static void
 iwl_bmiss_task(void *arg, int npending __unused)
 {
 	struct iwl_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211vap *vap;
 
 	if (sc->sc_flags & IWL_FLAG_DETACHING)
 		return;
-	ieee80211_beacon_miss(&sc->sc_ic);
+	/*
+	 * ieee80211_beacon_miss() without its task, so the state is checked
+	 * under the com lock as the handler runs.  In CSA, sta_beacon_miss()
+	 * completes the switch, which must still be pending: once an earlier
+	 * bmiss completed it, or CSA -> RUN failed, ic_csa_newchan is NULL
+	 * and ieee80211_csa_completeswitch() would assert or crash.
+	 */
+	IEEE80211_LOCK(ic);
+	vap = TAILQ_FIRST(&ic->ic_vaps);
+	if (vap != NULL && vap->iv_bmiss != NULL &&
+	    (ic->ic_flags & IEEE80211_F_SCAN) == 0 &&
+	    (vap->iv_state == IEEE80211_S_RUN ||
+	    (vap->iv_state == IEEE80211_S_CSA &&
+	    (ic->ic_flags & IEEE80211_F_CSAPENDING))))
+		vap->iv_bmiss(vap);
+	IEEE80211_UNLOCK(ic);
 }
 
 /*
@@ -3746,7 +3774,8 @@ iwl_rx_pkt(struct iwl_softc *sc, struct iwl_rx_data *data, struct mbufq *ml)
 			if (iwl_rx_packet_payload_len(pkt) < sizeof(*resp))
 				break;
 			missed = le32toh(resp->consec_missed_beacons_since_last_rx);
-			if (vap != NULL && vap->iv_state == IEEE80211_S_RUN &&
+			/* RUN or CSA; iwl_bmiss_task() makes the exact check. */
+			if (vap != NULL && vap->iv_state >= IEEE80211_S_RUN &&
 			    (ic->ic_flags & IEEE80211_F_SCAN) == 0 &&
 			    missed > vap->iv_bmissthreshold)
 				taskqueue_enqueue(sc->sc_tq, &sc->sc_bmiss_task);
