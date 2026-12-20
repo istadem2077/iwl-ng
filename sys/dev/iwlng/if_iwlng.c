@@ -2191,14 +2191,20 @@ iwl_addba_response(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap,
 		return (ret);
 	/*
 	 * The aggregation queue and the LQ table use a fixed 64-frame
-	 * window, so a smaller peer window would be overrun; keep the TID
-	 * on the AC queue instead, as OpenBSD iwm_ampdu_tx_start() does.
+	 * window, so a smaller peer window would be overrun.  net80211
+	 * and the peer already run the session, so stop it with a DELBA
+	 * (iwl_ba_task, since that enters the TX path) rather than leave
+	 * the peer reordering frames that never get a BAR.  The task also
+	 * marks the TID NAK'd, or the next QoS frame would send a new
+	 * ADDBA and loop.  OpenBSD iwm_ampdu_tx_start() refuses such a
+	 * window.
 	 */
-	if (tap->txa_wnd < IWL_FRAME_LIMIT)
-		return (ret);
 	IWL_LOCK(sc);
 	if (sc->sc_flags & IWL_FLAG_STA_ACTIVE) {
-		sc->sc_ba_tx_start_tidmask |= (1 << tid);
+		if (tap->txa_wnd < IWL_FRAME_LIMIT)
+			sc->sc_ba_tx_abort_tidmask |= (1 << tid);
+		else
+			sc->sc_ba_tx_start_tidmask |= (1 << tid);
 		taskqueue_enqueue(sc->sc_tq, &sc->sc_ba_task);
 	}
 	IWL_UNLOCK(sc);
@@ -2265,6 +2271,7 @@ iwl_ba_task(void *arg, int npending __unused)
 	struct ieee80211vap *vap;
 	struct ieee80211_node *ni;
 	struct iwl_node *in;
+	struct ieee80211_tx_ampdu *tap;
 	uint16_t args[3], failmask, abortmask, barmask, ssn;
 	uint16_t barssn[IWL_MAX_TID_COUNT];
 	uint8_t baid;
@@ -2384,9 +2391,20 @@ iwl_ba_task(void *arg, int npending __unused)
 	 */
 	IWL_UNLOCK(sc);
 	for (tid = 0; tid < IWL_MAX_TID_COUNT; tid++) {
-		if (abortmask & (1 << tid))
-			ieee80211_ampdu_stop(ni, &ni->ni_tx_ampdu[tid],
+		if (abortmask & (1 << tid)) {
+			tap = &ni->ni_tx_ampdu[tid];
+			ieee80211_ampdu_stop(ni, tap,
 			    IEEE80211_REASON_UNSPECIFIED);
+			/*
+			 * The stop clears RUNNING and txa_attempts but not
+			 * NAK, so net80211 would send a new ADDBA and the
+			 * peer answer with the same window.  Refuse that
+			 * window for good, as for a failed ADDBA;
+			 * ampdu_tx_stop() clears NAK on node cleanup.
+			 */
+			if (tap->txa_wnd < IWL_FRAME_LIMIT)
+				tap->txa_flags |= IEEE80211_AGGR_NAK;
+		}
 		if (barmask & (1 << tid))
 			(void)ieee80211_send_bar(ni, &ni->ni_tx_ampdu[tid],
 			    barssn[tid]);
@@ -2857,14 +2875,14 @@ iwl_tx(struct iwl_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 
 	/*
 	 * Control frames have no sequence control field, so SEQ_CTL stays
-	 * clear for them.  An aggregated frame carries the sequence number
-	 * written into the header copy below, which matches the ring index,
-	 * so the firmware must not override it (OpenBSD iwm_tx() sets
+	 * clear for them.  QoS data, on any queue, carries net80211's
+	 * per-TID sequence number, which a TX BA session's window is based
+	 * on, so the firmware must not override it (OpenBSD iwm_tx() sets
 	 * SEQ_CTL only for non-QoS frames, Linux iwl_mvm_set_tx_cmd()
 	 * clears it for QoS data).
 	 */
 	flags |= IWL_TX_CMD_FLG_BT_DIS;
-	if (type != IEEE80211_FC0_TYPE_CTL && !agg)
+	if (type != IEEE80211_FC0_TYPE_CTL && !IEEE80211_QOS_HAS_SEQ(wh))
 		flags |= IWL_TX_CMD_FLG_SEQ_CTL;
 
 	tx->sec_ctl = 0;
@@ -3150,7 +3168,7 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 	struct ieee80211_node *ni;
 	struct iwl_node *in;
 	uint32_t ssn;
-	int idx, qid, status, ok, decoded, resend;
+	int i, idx, sidx, qid, status, ok, decoded, resend;
 
 	qid = pkt->hdr.qid & ~0x80;
 	idx = pkt->hdr.idx;
@@ -3246,6 +3264,18 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 		iwl_ratectl_choose(sc, ni, resend);
 	}
 
+	/*
+	 * On an aggregation queue the frames after this one up to ssn were
+	 * block-acked before; the firmware held them back behind this
+	 * retry.  Linux iwl_mvm_rx_tx_cmd_single().
+	 */
+	sidx = IWL_AGG_SSN_TO_TXQ_IDX(ssn);
+	if (qid >= IWL_FIRST_AGG_TX_QUEUE &&
+	    ((sidx - ring->tail) & (IWL_TX_RING_COUNT - 1)) <=
+	    ((ring->cur - ring->tail) & (IWL_TX_RING_COUNT - 1)))
+		for (i = ring->tail; i != sidx;
+		    i = (i + 1) % IWL_TX_RING_COUNT)
+			ring->data[i].status = 0;
 	txd->status = !ok;
 
 	/*
@@ -3272,7 +3302,7 @@ iwl_rx_tx_cmd(struct iwl_softc *sc, struct iwl_rx_packet *pkt)
 	 * the firmware's scheduler SSN.  This also reclaims frames whose
 	 * own response was lost.
 	 */
-	iwl_txq_advance(sc, ring, IWL_AGG_SSN_TO_TXQ_IDX(ssn));
+	iwl_txq_advance(sc, ring, sidx);
 	iwl_txq_wake(sc, ring);
 }
 
