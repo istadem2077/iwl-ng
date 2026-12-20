@@ -707,7 +707,7 @@ int	iwl_send_cmd_pdu_status(struct iwl_softc *, uint32_t, uint16_t,
 	    const void *, uint32_t *);
 void	iwl_free_resp(struct iwl_softc *, struct iwl_host_cmd *);
 void	iwl_update_sched(struct iwl_softc *, int, int, uint8_t, uint16_t);
-void	iwl_txq_advance(struct iwl_softc *, struct iwl_tx_ring *, int);
+void	iwl_reset_sched(struct iwl_softc *, int, int, uint8_t);
 void	iwl_intr(void *);
 void	iwl_nic_error(struct iwl_softc *);
 

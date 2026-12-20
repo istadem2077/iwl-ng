@@ -51,6 +51,8 @@ Follow the commit message rules in the
 * If the code was ported from OpenBSD `iwm(4)` or Linux `iwlwifi`, name the
   upstream file and commit/revision in the body, for example
   `Obtained from: OpenBSD (if_iwm.c r1.4xx)`.
+  Wrong citations in commits that are already pushed are corrected in
+  [docs/ERRATA.md](docs/ERRATA.md), not by rewriting history.
 * If the change updates firmware command structures, say which firmware API
   it was checked against.
 

@@ -2582,7 +2582,10 @@ iwl_set_channel(struct ieee80211com *ic)
 	iwl_bss_chan_update(ic);
 }
 
-/* Modelled on FreeBSD rtwn_update_chw(). */
+/*
+ * Modelled on FreeBSD rtwn_update_chw() (dev/rtwn/if_rtwn.c); the OpenBSD
+ * equivalent is the ic_updatechan hook iwm_updatechan() (if_iwm.c r1.419).
+ */
 static void
 iwl_update_chw(struct ieee80211com *ic)
 {
@@ -3185,6 +3188,49 @@ iwl_ampdu_tx_done(struct iwl_softc *sc, struct iwl_tx_ring *ring,
 	}
 	IWL_DPRINTF(sc, IWL_DEBUG_XMIT, "qid %d: A-MPDU of %d, %d sent\n",
 	    ring->qid, tx_resp->frame_count, nsent);
+}
+
+/*
+ * Free every TX slot from ring->tail up to, but not including, idx and
+ * hand its frame back to net80211.  idx comes from the scheduler SSN in
+ * a TX response: every frame before it is done, even one whose own
+ * response was lost.  This is the only place that advances ring->tail.
+ */
+static void
+iwl_txq_advance(struct iwl_softc *sc, struct iwl_tx_ring *ring, int idx)
+{
+	struct iwl_tx_data *txd;
+
+	IWL_LOCK_ASSERT(sc);
+
+	/* The device must not reclaim past the last slot we queued. */
+	if (((idx - ring->tail) & (IWL_TX_RING_COUNT - 1)) >
+	    ((ring->cur - ring->tail) & (IWL_TX_RING_COUNT - 1))) {
+		IWL_DPRINTF(sc, IWL_DEBUG_XMIT,
+		    "qid %d: SSN index %d outside [%d, %d]\n",
+		    ring->qid, idx, ring->tail, ring->cur);
+		return;
+	}
+
+	while (ring->tail != idx) {
+		txd = &ring->data[ring->tail];
+		if (txd->m != NULL) {
+			iwl_reset_sched(sc, ring->qid, ring->tail,
+			    IWL_STATION_ID);
+			bus_dmamap_sync(ring->data_dmat, txd->map,
+			    BUS_DMASYNC_POSTWRITE);
+			bus_dmamap_unload(ring->data_dmat, txd->map);
+			ieee80211_tx_complete(txd->ni, txd->m, txd->status);
+			txd->m = NULL;
+			txd->ni = NULL;
+			if (ring->queued > 0)
+				ring->queued--;
+		}
+		ring->tail = (ring->tail + 1) % IWL_TX_RING_COUNT;
+	}
+
+	if (ring->queued == 0)
+		wakeup(ring);
 }
 
 /* TX status notification. */
