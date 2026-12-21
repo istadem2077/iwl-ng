@@ -1,0 +1,139 @@
+.\"-
+.\" SPDX-License-Identifier: BSD-3-Clause
+.\"
+.\" Copyright (c) 2026, Ismayil Taghi-Zada
+.\"
+.Dd December 19, 2026
+.Dt IWLNG 4
+.Os
+.Sh NAME
+.Nm iwlng
+.Nd Intel Wireless-AC 9560 IEEE 802.11a/b/g/n wireless network driver
+.Sh SYNOPSIS
+To load the driver as a module at boot time, place the following line in
+.Xr loader.conf 5 :
+.Bd -literal -offset indent
+if_iwlng_load="YES"
+.Ed
+.Sh DESCRIPTION
+The
+.Nm
+driver provides support for the Intel Wireless-AC 9560 integrated
+.Pq CNVi
+wireless adapter.
+It is a native
+.Xr net80211 4
+driver and does not depend on the LinuxKPI compatibility layer.
+.Pp
+The driver supports station mode, 802.11a/b/g/n with 20 and 40 MHz channels
+and up to two spatial streams, firmware scan offload and A-MPDU reception
+and transmission.
+Transmit rates are chosen by
+.Xr net80211 4
+rate control, unless a fixed legacy rate or HT MCS is set with the
+.Cm ucastrate
+parameter of
+.Xr ifconfig 8 .
+Encryption (WEP, WPA, WPA2) is performed in software by
+.Xr net80211 4 .
+Bluetooth coexistence runs in a fixed Wi-Fi-priority mode.
+.Pp
+The adapter requires a firmware image, which the driver loads with
+.Xr firmware 9 .
+It looks for
+.Pa iwlwifi-9000-pu-b0-jf-b0-46.ucode
+first and falls back to
+.Pa iwm9000fw .
+The image may be provided by a firmware kernel module or as a file in
+.Pa /boot/firmware/ .
+.Pp
+For more information on configuring this device, see
+.Xr ifconfig 8 .
+.Sh HARDWARE
+The
+.Nm
+driver supports the Intel Wireless-AC 9560 with PCI device IDs
+0x9df0, 0xa370, 0x31dc, 0x30dc and 0x271c.
+.Sh LOADER TUNABLES
+.Bl -tag -width indent
+.It Va hw.iwlng.firmware
+Name of the firmware image to try before the built-in defaults.
+.It Va hw.iwlng.disable_11n
+Set to 1 to disable 802.11n.
+.It Va hw.iwlng.ampdu_tx
+Set to 0 to disable A-MPDU transmission.
+The default is 1.
+.El
+.Sh SYSCTL VARIABLES
+.Bl -tag -width indent
+.It Va dev.iwlng.%d.debug
+Bit mask of debug messages to print.
+.It Va dev.iwlng.%d.restarts
+Number of times the device was restarted after a firmware crash or
+hardware error.
+Read-only.
+.It Va dev.iwlng.%d.frame_release
+Number of receive reorder
+.Pq frame release
+notifications from the firmware.
+The driver ignores them and leaves reordering to
+.Xr net80211 4 .
+Read-only.
+.It Va dev.iwlng.%d.ctkill_backoff
+Number of seconds the radio stays off after the device reports a
+critical temperature
+.Pq CT-kill .
+If the system is suspended during this time, the full time starts
+again on resume.
+Values are limited to 1 to 3600.
+The default is 5.
+.El
+.Sh EXAMPLES
+Join a WPA2 network:
+.Bd -literal -offset indent
+ifconfig wlan0 create wlandev iwlng0
+wpa_supplicant -i wlan0 -c /etc/wpa_supplicant.conf -B
+dhclient wlan0
+.Ed
+.Sh DIAGNOSTICS
+.Bl -diag
+.It "iwlng%d: could not load firmware image"
+The firmware image could not be found; install it as described above.
+.It "iwlng%d: fatal firmware error"
+The firmware crashed.
+The driver prints the firmware error log and restarts the device.
+.It "iwlng%d: too many firmware restarts, leaving device stopped until the interface is brought down and up"
+The firmware crashed again less than 60 seconds after each of the last
+three restarts.
+The driver takes the link down, and the device stays stopped until the interface is brought down and up
+with
+.Xr ifconfig 8 .
+.It "iwlng%d: device timeout"
+A transmitted frame was not completed in time; the device is restarted.
+.It "iwlng%d: device at critical temperature (%u degC), radio off for %u s"
+The device reached its critical temperature.
+The driver turns the radio off and stops the device for the time set by
+.Va dev.iwlng.%d.ctkill_backoff ,
+then turns the radio back on.
+The interface cannot be brought up during this time.
+.It "iwlng%d: radio is disabled by hardware switch"
+The rfkill switch is engaged.
+.El
+.Sh SEE ALSO
+.Xr iwlwifi 4 ,
+.Xr iwm 4 ,
+.Xr wlan 4 ,
+.Xr ifconfig 8 ,
+.Xr wpa_supplicant 8
+.Sh HISTORY
+The
+.Nm
+driver first appeared as an out-of-tree driver in 2026.
+.Sh CAVEATS
+Hardware crypto offload, 802.11ac and 802.11 power save are not supported
+yet.
+The
+.Cm powersave
+option of
+.Xr ifconfig 8
+is not supported.
